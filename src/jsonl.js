@@ -15,26 +15,57 @@ export async function readJsonl(path, onObject) {
   const rl = createInterface({ input: stream, crlfDelay: Infinity });
   let lines = 0;
   let bad = 0;
+  let recovered = 0;
+  let lastBad = -1;
+  let lastLine = 0;
   try {
     for await (const raw of rl) {
       lines++;
       const line = raw.trim();
       if (!line) continue;
+      lastLine = lines;
       let obj;
       try {
         obj = JSON.parse(line);
       } catch {
         bad++;
+        lastBad = lines;
+        // A crash can cut a line short, and older Claude Code then appended the next entry to
+        // the same line ("{partial{full}"). Recover the complete entry at the end if there is one.
+        const r = recoverTail(line);
+        if (r) {
+          recovered++;
+          onObject(r, lines);
+        }
         continue;
       }
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) onObject(obj, lines);
-      else bad++;
+      else {
+        bad++;
+        lastBad = lines;
+      }
     }
   } finally {
     rl.close();
     stream.destroy();
   }
-  return { lines, bad };
+  return { lines, bad, recovered, badLast: bad > 0 && lastBad === lastLine && bad === 1 };
+}
+
+function recoverTail(line) {
+  let from = 1;
+  for (let tries = 0; tries < 200; tries++) {
+    const i = line.indexOf('{"', from);
+    if (i < 0) return null;
+    try {
+      const o = JSON.parse(line.slice(i));
+      if (o && typeof o === 'object' && !Array.isArray(o)) return o;
+    } catch {
+      /* try the next one */
+    }
+    from = i + 2;
+  }
+  return null;
 }
 
 /** Reads only the first non-empty line of a file (cheap peek for session headers). */

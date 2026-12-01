@@ -15,6 +15,13 @@ const BASH_CAP = 30000;
 const TTL_5M = 5 * 60 * 1000;
 const TTL_1H = 60 * 60 * 1000;
 
+/** Max of a list without spreading it into arguments (large lists overflow the stack). */
+export function maxOf(arr, init = 0) {
+  let m = init;
+  for (const v of arr) if (v > m) m = v;
+  return m;
+}
+
 export function fmtTokens(n) {
   n = Math.round(n);
   if (n >= 1e9) return (n / 1e9).toFixed(2).replace(/\.?0+$/, '') + 'B';
@@ -61,8 +68,14 @@ export function fixedOverhead(L, o) {
   for (const c of fixed.slice(0, 6)) lines.push(`${c.label}: ~${fmtTokens(c.tokens / n)} per request, ${fmtTokens(c.tokens)} in total`);
   const fixes = [];
   const s = L.session;
+  // count calls made anywhere in the session, subagents included: a server only subagents use
+  // is still in use
   const mcpCalls = new Map();
-  for (const t of s.toolCalls) if (t.server) mcpCalls.set(t.server, (mcpCalls.get(t.server) || 0) + 1);
+  const countCalls = (ses) => {
+    for (const t of ses.toolCalls) if (t.server) mcpCalls.set(t.server, (mcpCalls.get(t.server) || 0) + 1);
+    for (const sub of ses.subagents || []) countCalls(sub);
+  };
+  countCalls(s);
   const servers = fixed.filter((c) => c.cat === 'mcp_tools').sort((a, b) => b.tokens - a.tokens);
   const loaded = servers.filter((c) => c.items.some((i) => !s.items[i].deferred));
   const unused = loaded.filter((c) => !mcpCalls.get(c.key.split('|')[1]));
@@ -109,7 +122,7 @@ export function bigOutputs(L, o) {
     const sizes = big.map((i) => itemTokens(L, i));
     const avg = sizes.reduce((a, b) => a + b, 0) / sizes.length;
     const carried = big.reduce((a, i) => a + (L.items.read[i] + L.items.write[i] + L.items.fresh[i]), 0);
-    const maxCarry = Math.max(...big.map((i) => L.items.carried[i]));
+    const maxCarry = maxOf(big.map((i) => L.items.carried[i]));
     const runs = big.length === 1 ? 'once' : `${big.length} times`;
     const atCap = c.cat === 'shell' && big.some((i) => s.items[i].chars >= BASH_CAP * 0.97 && s.items[i].chars <= BASH_CAP * 1.05);
     const name = c.cat === 'shell' ? `\`${c.key.split('|')[1]}\`` : c.label;
@@ -174,6 +187,9 @@ export function repeatedReads(L, o) {
 /** Requests whose cache read fell well short of the previous request's input. */
 export function findMisses(calls) {
   const misses = [];
+  // the cache lifetime is a property of how the session writes cache: if it ever writes 1-hour
+  // entries, judge pauses against an hour, not against the previous request alone
+  const oneHour = calls.some((c) => c.write1h > 0);
   for (let i = 1; i < calls.length; i++) {
     const p = calls[i - 1], c = calls[i];
     if (c.segment !== p.segment || p.T < 2000) continue;
@@ -181,7 +197,7 @@ export function findMisses(calls) {
     const rewritten = Math.min(c.write + c.fresh, p.T - c.read);
     if (rewritten < 1000) continue;
     const gap = c.ts && p.ts ? c.ts - p.ts : null;
-    const ttl = p.write1h > 0 ? TTL_1H : TTL_5M;
+    const ttl = oneHour ? TTL_1H : TTL_5M;
     let why;
     if (gap !== null && gap > ttl) why = 'idle';
     else if (c.model !== p.model) why = 'model';
@@ -279,9 +295,9 @@ export function longContext(L, o) {
   const comps = L.session.compactions;
   if (!big.length && !comps.length) return [];
   const tokens = big.reduce((a, c) => a + c.T, 0);
-  const peak = Math.max(0, ...L.calls.map((c) => c.T), ...comps.map((c) => c.preTokens || 0));
+  const peak = Math.max(maxOf(L.calls.map((c) => c.T)), maxOf(comps.map((c) => c.preTokens || 0)));
   const lines = [];
-  if (comps.length) lines.push(`compacted ${plural(comps.length, 'time')}${comps.some((c) => c.preTokens) ? `, at up to ${fmtTokens(Math.max(...comps.map((c) => c.preTokens || 0)))}` : ''}`);
+  if (comps.length) lines.push(`compacted ${plural(comps.length, 'time')}${comps.some((c) => c.preTokens) ? `, at up to ${fmtTokens(maxOf(comps.map((c) => c.preTokens || 0)))}` : ''}`);
   return [{
     id: 'long-context',
     kind: 'long-context',

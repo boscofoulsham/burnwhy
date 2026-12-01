@@ -42,4 +42,4 @@ What to change   (largest first)
       fix: Context only grows until /clear or compaction, and every request pays for all of it. Use /clear when you move to an unrelated task, and /compact with a focus when you need to keep going.
 
 Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the transcript at 4.0 chars/token (fitted to this session) and scaled so each request adds up to its reported total.
-1 line could not be parsed and was skipped (a session still being written ends with a partial line).
+The last line could not be parsed and was skipped (a session still being written ends with a partial line).

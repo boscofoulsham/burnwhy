@@ -1,7 +1,7 @@
 // Text and JSON output.
 import { basename } from 'node:path';
 import { catName } from './attribute.js';
-import { fmtTokens, fmtDuration, pct, plural, findMisses } from './patterns.js';
+import { fmtTokens, fmtDuration, pct, plural, findMisses, maxOf } from './patterns.js';
 import { clean } from './session.js';
 
 const SPARK = '▁▂▃▄▅▆▇█';
@@ -22,7 +22,7 @@ export function sparkline(values, width = 60) {
     for (let i = from; i < to; i++) m = Math.max(m, values[i]);
     buckets.push({ from, to, v: m });
   }
-  const max = Math.max(...buckets.map((x) => x.v)) || 1;
+  const max = maxOf(buckets.map((x) => x.v)) || 1;
   const line = buckets.map((x) => SPARK[Math.min(7, Math.floor((x.v / max) * 7.999))]).join('');
   return { line, buckets };
 }
@@ -118,7 +118,7 @@ export function renderSession(L, findings, opts, st) {
     if (b.from > 0 && L.calls[b.from].segment !== L.calls[b.from - 1].segment) return 'c';
     return ' ';
   }).join('');
-  lines.push(st.bold('Tokens per request') + st.dim(`   (${L.calls.length} requests, peak ${fmtTokens(Math.max(...values))}${L.calls.length > 60 ? `, ${Math.ceil(L.calls.length / 60)} per column` : ''})`));
+  lines.push(st.bold('Tokens per request') + st.dim(`   (${L.calls.length} requests, peak ${fmtTokens(maxOf(values))}${L.calls.length > 60 ? `, ${Math.ceil(L.calls.length / 60)} per column` : ''})`));
   lines.push(`  ${st.cyan(sp.line)}`);
   if (marks.trim()) lines.push(`  ${st.yellow(marks)}  ${st.dim('! cache expired or invalidated   c compacted')}`);
   lines.push('');
@@ -156,8 +156,19 @@ function costLine(p, cost, st) {
 function renderFooter(lines, L, opts, st) {
   const c = L.calibration;
   const notes = [];
+  const cf = L.confidence;
+  if (cf && cf.hiddenShare >= 0.05) {
+    notes.push(`Low confidence: ${pct(cf.hidden, L.totals.input)} of input (${fmtTokens(cf.hidden)} tokens) could not be matched to anything in the transcript, such as PDFs, large images or server-side tool expansions. It is listed as its own cause rather than blamed on visible content.${L.calibration.hasShape ? '' : ' The inferred system prompt line may include some of it too.'}${cf.worst ? ` Worst request: #${cf.worst.request}, ${pct(cf.worst.share, 1)} of its input unexplained.` : ''}`);
+  } else if (cf && cf.worst && cf.worst.share >= 0.3) {
+    notes.push(`Request #${cf.worst.request}: ${pct(cf.worst.share, 1)} of its input could not be matched to transcript content.`);
+  }
   notes.push(`Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the transcript at ${(1 / c.k).toFixed(1)} chars/token (${c.method === 'fit' ? 'fitted to this session' : 'default'}) and scaled so each request adds up to its reported total.`);
-  if (L.session.badLines) notes.push(`${plural(L.session.badLines, 'line')} could not be parsed and ${L.session.badLines === 1 ? 'was' : 'were'} skipped (a session still being written ends with a partial line).`);
+  if (L.session.badLines) {
+    notes.push(L.session.badLast
+      ? 'The last line could not be parsed and was skipped (a session still being written ends with a partial line).'
+      : `${plural(L.session.badLines, 'line')} could not be parsed and ${L.session.badLines === 1 ? 'was' : 'were'} skipped (damaged lines, for example after a crash; complete entries glued onto them were recovered).`);
+  }
+  if (Math.abs(L.drift || 0) > 0.5) notes.push(`Internal check: the attribution is off from the reported total by ${Math.round(L.drift)} tokens. Please report this.`);
   if (L.session.duplicateCalls) notes.push(`${plural(L.session.duplicateCalls, 'response')} copied from another session file were not counted twice.`);
   for (const n of notes) lines.push(st.dim(n));
 }
@@ -223,6 +234,7 @@ export function sessionJson(L, findings) {
     compactions: s.compactions.length,
     totals: { ...L.totals, cost: undefined, ...(L.pricing.enabled ? { estCostUsd: +L.totals.cost.toFixed(6) } : {}) },
     calibration: { tokensPerChar: +L.calibration.k.toFixed(4), fixedBaseline: Math.round(L.calibration.B), method: L.calibration.method, systemPromptInTranscript: L.calibration.hasShape },
+    confidence: { unexplainedInput: Math.round(L.confidence.hidden), unexplainedShare: +L.confidence.hiddenShare.toFixed(4), worstRequest: L.confidence.worst ? { request: L.confidence.worst.request, unexplainedShare: +L.confidence.worst.share.toFixed(4) } : null },
     causes: L.causes.filter((c) => c.tokens > 0).map((c) => causeJson(c, L.totals.all)),
     findings: findings.map(({ id, kind, tokens, title, lines, fix }) => ({ id, kind, tokens: Math.round(tokens), title, details: lines, fix })),
     perRequest: L.calls.map((c) => ({ ts: c.ts ? new Date(c.ts).toISOString() : null, model: c.model, input: c.T, cacheRead: c.read, cacheWrite: c.write, uncachedInput: c.fresh, output: c.output })),

@@ -5,6 +5,8 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const dir = dirname(fileURLToPath(import.meta.url));
-const files = readdirSync(dir).filter((f) => f.endsWith('.test.js')).sort().map((f) => join(dir, f));
+const list = (d) => readdirSync(d).filter((f) => f.endsWith('.test.js')).sort().map((f) => join(d, f));
+// test/review/ holds the independent review's adversarial tests; they are part of the suite
+const files = [...list(dir), ...list(join(dir, 'review'))];
 const r = spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit' });
 process.exit(r.status ?? 1);

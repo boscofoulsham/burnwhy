@@ -44,6 +44,8 @@ const CAT_NAMES = {
   other_tool: 'Other tool output',
   compact_summary: 'Compaction summaries',
   output: 'Model output (billed as output)',
+  hidden: 'Not visible in the transcript',
+  advisor: 'Advisor consultations',
   subagent: 'Subagents',
 };
 export function catName(cat) {
@@ -52,23 +54,59 @@ export function catName(cat) {
 
 export const FIXED_CATS = new Set(['unseen', 'system', 'tools', 'mcp_tools', 'listings', 'instructions']);
 
-/**
- * Walks the timeline and yields, for each call, the item indexes in its context (fixed first).
- * `history` is append-only within a segment (a new array starts at each compaction), so a call's
- * history is history[0..n) and we can keep a reference instead of copying.
- */
+// One "run" of context: a shape's fixed items, or the history of one compaction segment.
+// History only grows within a segment, so a request's view of it is the first n items. Each run
+// keeps prefix sums of item sizes and difference arrays, so sharing out one request costs
+// O(log items) instead of O(items) and long sessions stay fast.
 function* replay(s) {
-  let fixed = [];
-  let history = [];
+  const runs = [];
+  const fixedRuns = new Map();
+  let fixed = null;
+  let hist = { idx: [], cum: [0], seen: 0, d: null };
+  runs.push(hist);
   let segment = 0;
+  const shapeRun = (hash) => {
+    if (!fixedRuns.has(hash)) {
+      const idx = s.shapes.get(hash) || [];
+      const r = { idx, cum: [0], seen: 0, d: null };
+      for (const i of idx) r.cum.push(r.cum[r.cum.length - 1] + s.items[i].chars);
+      fixedRuns.set(hash, r);
+      runs.push(r);
+    }
+    return fixedRuns.get(hash);
+  };
   for (const ev of s.timeline) {
-    if (ev.t === 'item') history.push(ev.i);
-    else if (ev.t === 'shape') fixed = s.shapes.get(ev.hash) || [];
+    if (ev.t === 'item') {
+      hist.idx.push(ev.i);
+      hist.cum.push(hist.cum[hist.cum.length - 1] + s.items[ev.i].chars);
+    } else if (ev.t === 'shape') fixed = shapeRun(ev.hash);
     else if (ev.t === 'compact') {
-      history = [];
+      hist = { idx: [], cum: [0], seen: 0, d: null };
+      runs.push(hist);
       segment++;
-    } else if (ev.t === 'call') yield { c: ev.c, fixed, history, n: history.length, segment };
+    } else if (ev.t === 'call') yield { c: ev.c, fixed, fn: fixed ? fixed.idx.length : 0, hist, n: hist.idx.length, segment, runs };
   }
+}
+
+/** Largest j with cum[j] <= x (cum is non-decreasing, cum[0] = 0). */
+function locate(cum, x, hi) {
+  let lo = 0;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (cum[mid] <= x) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function diffs(run) {
+  if (!run.d) run.d = { read: [], write: [], fresh: [], cost: [], cnt: [] };
+  return run.d;
+}
+function rangeAdd(arr, from, to, v) {
+  if (to <= from || v === 0) return;
+  arr[from] = (arr[from] || 0) + v;
+  arr[to] = (arr[to] || 0) - v;
 }
 
 /** Least-squares fit of reported input = B + k * chars. Falls back to k=0.25 when the fit is not credible. */
@@ -105,6 +143,16 @@ export function calibrate(points) {
   return { k, B: Math.min(B, minT), method: 'fit' };
 }
 
+// When the visible content explains less than 1/HIDDEN_RATIO of a request's input, the excess is
+// not spread over visible causes (that would blame them for content we cannot see, such as PDFs or
+// server-side expansions); it goes to its own "not visible in the transcript" cause instead.
+export const HIDDEN_RATIO = 1.5;
+// Largest fixed overhead per request we are willing to label "system prompt + tool definitions"
+// without seeing it. Claude Code's own is typically 15-35k tokens (HN: "sends 33k tokens before
+// reading the prompt"), more with many MCP tools loaded upfront.
+export const MAX_UNSEEN = 50000;
+export const MAX_UNSEEN_WITH_SHAPE = 20000;
+
 /**
  * @param {object} s parsed session
  * @param {{prices?: object}} opts
@@ -120,20 +168,23 @@ export function attribute(s, opts = {}) {
     carried: new Uint32Array(N),
     firstCall: new Int32Array(N).fill(-1),
   };
-  const base = { read: 0, write: 0, fresh: 0, cost: 0, carried: 0 };
+  const zero = () => ({ read: 0, write: 0, fresh: 0, output: 0, cost: 0, carried: 0 });
+  const base = zero();
+  const hidden = zero();
+  const advisor = zero();
   const output = { tokens: 0, cost: 0 };
 
-  // pass 1: calibration points
+  // pass 1: calibration points (requests the transcript's content can explain)
   const ctx = [];
+  let runs = [];
   for (const r of replay(s)) {
-    let x = 0;
-    for (const i of r.fixed) x += s.items[i].chars;
-    for (let j = 0; j < r.n; j++) x += s.items[r.history[j]].chars;
+    runs = r.runs;
     const c = s.calls[r.c];
     const T = c.fresh + c.write5m + c.write1h + c.read;
-    ctx.push({ ...r, x, T });
+    const x = (r.fixed ? r.fixed.cum[r.fn] : 0) + r.hist.cum[r.n];
+    ctx.push({ ...r, x, T, advisor: !!c.advisor });
   }
-  const cal = calibrate(ctx.filter((p) => p.T > 0));
+  const cal = calibrate(ctx.filter((p) => p.T > 0 && !p.advisor));
   const { k, B } = cal;
   const hasShape = s.shapes.size > 0;
 
@@ -152,39 +203,91 @@ export function attribute(s, opts = {}) {
         unpricedModels.add(c.model);
       }
     }
+    const wRate = rate ? (c.write5m + c.write1h > 0 ? (c.write5m * rate.write5m + c.write1h * rate.write1h) / (c.write5m + c.write1h) : rate.write5m) : 0;
+    const write = c.write5m + c.write1h;
+    if (r.advisor) {
+      // advisor sub-inferences read their own transcript copy; we only know their totals
+      advisor.read += c.read;
+      advisor.write += write;
+      advisor.fresh += c.fresh;
+      advisor.output += c.output;
+      if (rate) advisor.cost += c.read * rate.read + write * wRate + c.fresh * rate.input + c.output * rate.output;
+      advisor.carried++;
+      continue;
+    }
     const S = r.x * k;
     let b = Math.min(B, T);
-    let scale = S > 0 ? (T - b) / S : 0;
-    if (S <= 0) b = T;
-    let readLeft = c.read;
-    let writeLeft = c.write5m + c.write1h;
-    const wRate = rate ? (c.write5m + c.write1h > 0 ? (c.write5m * rate.write5m + c.write1h * rate.write1h) / (c.write5m + c.write1h) : rate.write5m) : 0;
-    const take = (amount) => {
-      const rd = Math.min(amount, readLeft);
-      readLeft -= rd;
-      const rest = amount - rd;
-      const wr = Math.min(rest, writeLeft);
-      writeLeft -= wr;
-      return [rd, wr, rest - wr];
+    let scale, unexplained = 0;
+    if (S <= 0) {
+      b = T;
+      scale = 0;
+    } else if (T - b > HIDDEN_RATIO * S) {
+      scale = 1;
+      unexplained = T - b - S;
+    } else scale = (T - b) / S;
+    const f = k * scale; // tokens per character for this request
+    // token-space regions, oldest content first: cache read, then cache write, then uncached
+    const regions = [
+      ['read', 0, c.read, rate ? rate.read : 0],
+      ['write', c.read, c.read + write, wRate],
+      ['fresh', c.read + write, T, rate ? rate.input : 0],
+    ];
+    const split = (from, to, into) => {
+      for (const [kind, r0, r1, pr] of regions) {
+        const a = Math.max(from, r0), z = Math.min(to, r1);
+        if (z > a) {
+          into[kind] += z - a;
+          into.cost += (z - a) * pr;
+        }
+      }
     };
-    const [br, bw, bf] = take(b);
-    base.read += br;
-    base.write += bw;
-    base.fresh += bf;
-    if (rate) base.cost += br * rate.read + bw * wRate + bf * rate.input;
-    if (b > 0) base.carried++;
-    const visit = (i) => {
-      const a = s.items[i].chars * k * scale;
-      const [rd, wr, fr] = take(a);
-      acc.read[i] += rd;
-      acc.write[i] += wr;
-      acc.fresh[i] += fr;
-      if (rate) acc.cost[i] += rd * rate.read + wr * wRate + fr * rate.input;
-      acc.carried[i]++;
-      if (acc.firstCall[i] < 0) acc.firstCall[i] = perCall.length;
-    };
-    for (const i of r.fixed) visit(i);
-    for (let j = 0; j < r.n; j++) visit(r.history[j]);
+    // The inferred fixed part is plausible as a system prompt + tool definitions only up to a
+    // point; beyond that it is more likely hidden content (a PDF in the first message, say), so the
+    // excess is reported as not visible rather than labelled as system prompt.
+    const bSys = Math.min(b, hasShape ? MAX_UNSEEN_WITH_SHAPE : MAX_UNSEEN);
+    split(0, bSys, base);
+    if (bSys > 0) base.carried++;
+    if (b > bSys) {
+      split(bSys, b, hidden);
+      hidden.carried++;
+    }
+    let pos = b;
+    const segs = [];
+    if (r.fixed && r.fn) segs.push([r.fixed, r.fn]);
+    if (r.n) segs.push([r.hist, r.n]);
+    for (const [run, n] of segs) {
+      const len = run.cum[n] * f;
+      const d = diffs(run);
+      rangeAdd(d.cnt, 0, n, 1);
+      if (run.seen < n) {
+        for (let j = run.seen; j < n; j++) if (acc.firstCall[run.idx[j]] < 0) acc.firstCall[run.idx[j]] = perCall.length;
+        run.seen = n;
+      }
+      if (len > 0) {
+        for (const [kind, r0, r1, pr] of regions) {
+          const a = Math.max(pos, r0), z = Math.min(pos + len, r1);
+          if (z <= a) continue;
+          const ca = (a - pos) / f, cz = (z - pos) / f; // character positions within the run
+          const j0 = locate(run.cum, ca, n), j1 = locate(run.cum, cz, n);
+          const direct = (j, chars) => {
+            if (j >= n || chars <= 0) return;
+            const i = run.idx[j];
+            acc[kind][i] += chars * f;
+            acc.cost[i] += chars * f * pr;
+          };
+          if (j0 === j1) direct(j0, cz - ca);
+          else {
+            direct(j0, run.cum[j0 + 1] - ca);
+            rangeAdd(d[kind], j0 + 1, j1, f);
+            if (pr) rangeAdd(d.cost, j0 + 1, j1, f * pr);
+            direct(j1, cz - run.cum[j1]);
+          }
+        }
+      }
+      pos += len;
+    }
+    split(pos, T, hidden);
+    if (unexplained > 0) hidden.carried++;
     output.tokens += c.output;
     if (rate) output.cost += c.output * rate.output;
     perCall.push({
@@ -193,15 +296,36 @@ export function attribute(s, opts = {}) {
       model: c.model,
       T,
       read: c.read,
-      write: c.write5m + c.write1h,
+      write,
       write1h: c.write1h,
       fresh: c.fresh,
       output: c.output,
       shape: c.shape,
       segment: r.segment,
       scale,
-      contextItems: r.fixed.length + r.n,
+      unexplained: (T - pos > 1e-9 ? T - pos : 0) + (b - bSys),
+      contextItems: r.fn + r.n,
     });
+  }
+  // fold the difference arrays back onto items
+  for (const run of runs) {
+    if (!run.d) continue;
+    const d = run.d;
+    let rd = 0, wr = 0, fr = 0, co = 0, cn = 0;
+    for (let j = 0; j < run.idx.length; j++) {
+      rd += d.read[j] || 0;
+      wr += d.write[j] || 0;
+      fr += d.fresh[j] || 0;
+      co += d.cost[j] || 0;
+      cn += d.cnt[j] || 0;
+      const i = run.idx[j];
+      const ch = s.items[i].chars;
+      acc.read[i] += rd * ch;
+      acc.write[i] += wr * ch;
+      acc.fresh[i] += fr * ch;
+      acc.cost[i] += co * ch;
+      acc.carried[i] += Math.round(cn);
+    }
   }
 
   // causes: group items by (cat, group)
@@ -227,6 +351,10 @@ export function attribute(s, opts = {}) {
     x.count = base.carried;
     x.perCall = B;
   }
+  if (hidden.read + hidden.write + hidden.fresh > 0) {
+    const x = addCause('hidden|', 'hidden', 'Content the transcript does not show (PDFs, images, server-side)', hidden);
+    x.count = hidden.carried;
+  }
   for (let i = 0; i < N; i++) {
     const it = s.items[i];
     if (acc.carried[i] === 0 && it.chars === 0) continue;
@@ -234,9 +362,13 @@ export function attribute(s, opts = {}) {
     x.items.push(i);
     x.count++;
     x.ownChars += it.chars;
-    x.maxCarried = Math.max(x.maxCarried, acc.carried[i]);
+    if (acc.carried[i] > x.maxCarried) x.maxCarried = acc.carried[i];
   }
   if (output.tokens > 0) addCause('output|', 'output', 'Model output (replies, thinking, tool calls)', { output: output.tokens, cost: output.cost });
+  if (advisor.carried > 0) {
+    const x = addCause('advisor|', 'advisor', 'Advisor consultations (/advisor)', advisor);
+    x.count = advisor.carried;
+  }
 
   // subagents
   const subs = (s.subagents || []).map((sub) => attribute(sub, opts));
@@ -247,16 +379,24 @@ export function attribute(s, opts = {}) {
     x.sub = sl;
   }
 
-  const own = perCall.reduce((a, c) => ({ read: a.read + c.read, write: a.write + c.write, fresh: a.fresh + c.fresh, output: a.output + c.output }), { read: 0, write: 0, fresh: 0, output: 0 });
-  const totals = { ...own };
-  let cost = base.cost + output.cost;
+  // totals come straight from the reported usage, independently of the attribution above
+  const totals = { read: 0, write: 0, fresh: 0, output: 0 };
+  for (const c of s.calls) {
+    totals.read += c.read;
+    totals.write += c.write5m + c.write1h;
+    totals.fresh += c.fresh;
+    totals.output += c.output;
+  }
+  let cost = base.cost + hidden.cost + output.cost + advisor.cost;
   for (let i = 0; i < N; i++) cost += acc.cost[i];
+  let hiddenAll = hidden.read + hidden.write + hidden.fresh;
   for (const sl of subs) {
     totals.read += sl.totals.read;
     totals.write += sl.totals.write;
     totals.fresh += sl.totals.fresh;
     totals.output += sl.totals.output;
     cost += sl.totals.cost;
+    hiddenAll += sl.confidence.hidden;
     priced += sl.pricing.priced;
     unpriced += sl.pricing.unpriced;
     for (const m of sl.pricing.unpricedModels) unpricedModels.add(m);
@@ -267,8 +407,17 @@ export function attribute(s, opts = {}) {
 
   const causes = [...causeMap.values()];
   for (const x of causes) x.tokens = x.read + x.write + x.fresh + x.output;
+  const exactSum = causes.reduce((a, x) => a + x.tokens, 0);
   roundCauses(causes, totals.all);
   causes.sort((a, b) => b.tokens - a.tokens || a.key.localeCompare(b.key));
+
+  // how much of the input the transcript could not account for, and the worst request
+  let worst = null;
+  for (let j = 0; j < perCall.length; j++) {
+    const pc = perCall[j];
+    const share = pc.T > 0 ? pc.unexplained / pc.T : 0;
+    if (share > 0 && (!worst || share > worst.share)) worst = { request: j + 1, share, tokens: pc.unexplained };
+  }
 
   return {
     session: s,
@@ -277,6 +426,8 @@ export function attribute(s, opts = {}) {
     items: acc,
     causes,
     totals,
+    drift: exactSum - totals.all,
+    confidence: { hidden: hiddenAll, hiddenShare: totals.input > 0 ? hiddenAll / totals.input : 0, worst },
     subagents: subs,
     pricing: { enabled: !!prices, priced, unpriced, unpricedModels: [...unpricedModels], path: prices ? prices.path : null, asOf: prices ? prices.asOf : null },
   };

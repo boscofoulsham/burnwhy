@@ -1,6 +1,6 @@
 // Independent review: adversarial parser + attribution tests.
-// Tests marked { todo } reproduce a bug found in review: they run and are expected to fail
-// until the bug is fixed (node:test reports them as "# TODO" without failing the run).
+// Tests that were marked { todo } reproduced bugs found in review; the bugs are fixed and
+// the tests now run as ordinary tests.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -128,7 +128,7 @@ test('review: responses without message.id but with requestId are deduped by req
 });
 
 test('review: responses with neither message.id nor requestId (one line per block) are not double counted',
-  { todo: 'LOW: falls back to the per-line uuid, so each block line of one response is a separate request' }, async () => {
+  {}, async () => {
     const d = tmp();
     const u = usage(5, 1000, 0, 30);
     const a = asst(undefined, u, { content: [{ type: 'text', text: 'a' }] });
@@ -176,7 +176,7 @@ test('review: inline sidechains (older Claude Code) become separate subagents, n
 });
 
 test('review: a subagent recorded both inline (isSidechain) and in subagents/ is counted once',
-  { todo: 'HIGH (conditional): single-session mode passes no seenMsgIds, so the same responses in both places are summed twice' }, async () => {
+  {}, async () => {
     const d = tmp();
     const main = [usage(10, 5000, 0, 50)];
     const sa = [usage(10, 4000, 0, 70)];
@@ -242,7 +242,7 @@ test('review: zero-token turns, empty sessions and requests with no visible cont
 });
 
 test('review: Claude Code /advisor sub-inference tokens (usage.iterations advisor_message) are part of the totals',
-  { todo: 'HIGH: advisor tokens are excluded from top-level usage (API docs) and burnwhy never reads usage.iterations' }, async () => {
+  {}, async () => {
     const d = tmp();
     const u = usage(1760, 0, 412, 531, {
       iterations: [
@@ -274,7 +274,7 @@ test('review: Windows-style paths in a transcript group reads and edits of the s
 });
 
 test('review: Windows paths are shown relative to the project like POSIX paths',
-  { todo: 'LOW: shortPath uses the host platform\'s path module, so a Windows transcript read on macOS/Linux shows full C:\\ paths' }, async () => {
+  {}, async () => {
     const d = tmp();
     const cwd = 'C:\\Users\\dev\\shop';
     const L = await ledger(writeJsonl(file(d), [
@@ -284,7 +284,7 @@ test('review: Windows paths are shown relative to the project like POSIX paths',
   });
 
 test('review: one file read with / and \\ separators is one cause',
-  { todo: 'LOW: "C:/x/a.ts" and "C:\\x\\a.ts" are grouped as two files, so re-reads are missed' }, async () => {
+  {}, async () => {
     const d = tmp();
     const cwd = 'C:\\w';
     const L = await ledger(writeJsonl(file(d), [
@@ -312,7 +312,7 @@ test('review: hostile strings: 40 MB tool output, escape codes, __proto__ ids, h
 });
 
 test('review: a deeply nested tool_result (hostile transcript) does not crash the parser',
-  { todo: 'MEDIUM: contentChars/blockChars recurse once per nesting level; ~100k levels throw RangeError (stack overflow) and abort the run' }, async () => {
+  {}, async () => {
     const d = tmp();
     const depth = 100000;
     const nested = '{"type":"tool_result","content":['.repeat(depth) + '"x"' + ']}'.repeat(depth);
@@ -324,7 +324,7 @@ test('review: a deeply nested tool_result (hostile transcript) does not crash th
   });
 
 test('review: when visible content explains only a fraction of a request, the output says the split is weak',
-  { todo: 'MEDIUM: scale factors of 10x+ (hidden content such as PDFs, server-side expansion, advisor turns) are silently spread over visible causes' }, async () => {
+  {}, async () => {
     const d = tmp();
     // a 40-page PDF is counted as one 1,600-token image; the API reported ~80k for it
     const lines = [userText('go')];
@@ -333,8 +333,13 @@ test('review: when visible content explains only a fraction of a request, the ou
     const L = await ledger(writeJsonl(file(d), lines));
     const { renderSession, makeStyle } = await import('../../src/render.js');
     const out = renderSession(L, detectAll(L, {}), { top: 5, fixes: 6 }, makeStyle(false));
+    // fixed: the excess is no longer spread over visible causes (scale stays <= 1.5); it is its
+    // own cause, and the output says how much could not be matched
     const maxScale = Math.max(...L.calls.map((c) => c.scale));
-    assert.ok(maxScale > 5, `scale ${maxScale}`);
+    assert.ok(maxScale <= 1.5, `scale ${maxScale}`);
+    const hidden = L.causes.find((c) => c.cat === 'hidden');
+    assert.ok(hidden && hidden.tokens > 0.3 * L.totals.input, 'the PDF tokens land (mostly) in the hidden cause');
+    assert.ok(L.confidence.hiddenShare > 0.3);
     assert.match(out, /could not (be )?(explain|match)|unexplained|hidden content|low confidence/i);
   });
 
@@ -371,7 +376,7 @@ test('review: Codex token_usage_record before its token_count twin is counted on
 });
 
 test('review: Codex token_usage_record repeated with the same response_id in one rollout is counted once',
-  { todo: 'MEDIUM: single-session mode passes no seen set, so duplicate response_ids in one file are summed' }, async () => {
+  {}, async () => {
     const d = tmp();
     const rec = cx('token_usage_record', { usage: { input_tokens: 800, output_tokens: 8 }, response_id: 'resp_1' });
     const L = attribute(await parseCodexSession(writeJsonl(join(d, 'r.jsonl'), [meta, rec, rec])));
@@ -379,7 +384,7 @@ test('review: Codex token_usage_record repeated with the same response_id in one
   });
 
 test('review: Codex token_count without total_token_usage keeps two identical consecutive responses',
-  { todo: 'LOW: dedupe falls back to comparing last_token_usage, so two genuinely equal responses collapse into one' }, async () => {
+  {}, async () => {
     const d = tmp();
     const tc = cx('event_msg', { type: 'token_count', info: { last_token_usage: { input_tokens: 700, output_tokens: 7 } } });
     const L = attribute(await parseCodexSession(writeJsonl(join(d, 'r.jsonl'), [
@@ -416,7 +421,7 @@ test('review: unrounded per-kind attribution matches the totals when content doe
 });
 
 test('review: a crash-truncated line glued to the next entry on resume does not lose that entry\'s usage',
-  { todo: 'LOW: Claude Code before the CHANGELOG fix "first transcript entry written after resuming ... lost when a crash had cut the transcript\'s last line short" leaves `{partial{full}` lines; the full entry\'s usage is dropped and the note blames "a session still being written"' }, async () => {
+  {}, async () => {
     const d = tmp();
     const u1 = usage(5, 1000, 0, 10);
     const u2 = usage(5, 100, 1000, 10);
@@ -427,7 +432,7 @@ test('review: a crash-truncated line glued to the next entry on resume does not 
   });
 
 test('review: an MCP server used only by a subagent is not reported as "never called"',
-  { todo: 'MEDIUM: fixedOverhead() looks at the main thread\'s toolCalls only, so it tells you to switch off a server your subagents use' }, async () => {
+  {}, async () => {
     const d = tmp();
     const tools = [{ name: 'mcp__playwright__browser_navigate', description: 'd'.repeat(30000), input_schema: { type: 'object' } }, { name: 'Read', description: 'r', input_schema: {} }];
     const shape = { type: 'api-request-shape', shapeHash: 'h1', timestamp: ts(0), shape: { system: [{ type: 'text', text: 's'.repeat(8000) }], tools } };

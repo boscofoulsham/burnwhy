@@ -50,7 +50,7 @@ test('review cli: text output with unicode file paths keeps columns and does not
 });
 
 test('review cli: two projects whose names encode to the same folder (my-app, my_app) are not mixed up',
-  { todo: 'MEDIUM: claudeLatestFor returns the newest file in the encoded folder without checking its recorded cwd' }, () => {
+  {}, () => {
     const base = tmp();
     const home = join(base, 'home');
     const a = join(base, 'my-app');
@@ -126,7 +126,7 @@ test('review cli: --days counts a resumed/forked session\'s copied responses onc
 });
 
 test('review cli: an older-layout subagent file at the project top level (agent-*.jsonl) is not picked as "the newest session"',
-  { todo: 'LOW (format ASSUMED from Claude Code 2.0.x layout): any top-level .jsonl is treated as a session' }, () => {
+  {}, () => {
     const base = tmp();
     const home = join(base, 'home');
     const cwd = join(base, 'p');
@@ -149,7 +149,7 @@ test('review cli: bad flag values and a missing --session give a clean usage err
 });
 
 test('review cli: --top 0.5 / --fixes 2.7 are rejected or rounded, not used as fractional slice bounds',
-  { todo: 'LOW: posInt accepts fractions; --top 0.5 lists zero causes while the header says "top 0 of N"' }, () => {
+  {}, () => {
     const base = tmp();
     const home = join(base, 'home');
     const cwd = join(base, 'p');

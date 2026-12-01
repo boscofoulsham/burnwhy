@@ -117,13 +117,15 @@ export async function parseCodexSession(path, opts = {}) {
   let lastTotal = null;
   let useRecords = false;
   let outputMark = null; // timeline index of the first model-output item since the last call
-  const seen = opts.seenMsgIds || null;
+  // response ids are deduped even within one rollout: forks replay their parent's records
+  const seen = opts.seenMsgIds || new Set();
+  let itemsSinceCount = false;
 
   const markOutput = () => {
     if (outputMark === null) outputMark = s.timeline.length;
   };
   const addCall = (u, id, ts, m) => {
-    if (id && seen) {
+    if (id) {
       if (seen.has(id)) {
         s.duplicateCalls++;
         return;
@@ -142,7 +144,15 @@ export async function parseCodexSession(path, opts = {}) {
     outputMark = null;
   };
 
+  let errors = 0;
   const r = await readJsonl(path, (o) => {
+    try {
+      handle(o);
+    } catch {
+      errors++;
+    }
+  });
+  function handle(o) {
     const ts = o.timestamp ?? null;
     if (ts) touchTime(s, ts);
     const p = o.payload && typeof o.payload === 'object' ? o.payload : {};
@@ -182,18 +192,23 @@ export async function parseCodexSession(path, opts = {}) {
         if (p.type !== 'token_count' || useRecords) return;
         const info = p.info;
         if (!info || !info.last_token_usage) return;
-        const tot = JSON.stringify(info.total_token_usage || info.last_token_usage);
-        if (tot === lastTotal) return; // re-emission of the same count
+        // Codex re-emits the same count several times. With a cumulative total that is easy to
+        // spot; without one, an identical last_token_usage is only a repeat if no new items
+        // arrived in between (two genuinely equal responses must both count).
+        const tot = info.total_token_usage ? 'T' + JSON.stringify(info.total_token_usage) : 'L' + JSON.stringify(info.last_token_usage);
+        if (tot === lastTotal && (tot[0] === 'T' || !itemsSinceCount)) return;
         lastTotal = tot;
+        itemsSinceCount = false;
         addCall(info.last_token_usage, null, ts, null);
         return;
       }
       case 'response_item':
+        itemsSinceCount = true;
         return responseItem(p, ts);
       default:
         return;
     }
-  });
+  }
 
   function responseItem(p, ts) {
     switch (p.type) {
@@ -269,7 +284,8 @@ export async function parseCodexSession(path, opts = {}) {
     }
   }
 
-  s.badLines = r.bad;
+  s.badLines = r.bad + errors;
+  s.badLast = r.badLast;
   if (!s.id) s.id = basename(path).replace(/\.jsonl$/, '');
   return s;
 }

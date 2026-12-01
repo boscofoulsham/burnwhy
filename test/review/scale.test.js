@@ -43,7 +43,7 @@ test('review scale: ~230 MB transcript streams under a 160 MB heap and totals st
 });
 
 test('review scale: a session with 150k requests renders (no Math.max(...array) stack overflow)',
-  { timeout: 600000, todo: 'LOW: render.js:121 and patterns.js:282 spread one argument per request into Math.max; >~120k requests throws RangeError' }, async () => {
+  { timeout: 600000 }, async () => {
     const { home, cwd, path } = setup('99999999-bbbb-4000-8000-000000000001');
     const N = 150000;
     await writeBig(path, N, (i) => line({ type: 'assistant', cwd, timestamp: ts(i), message: { id: `m${i}`, model: 'claude-haiku-4-5', content: [], usage: { input_tokens: 1, cache_read_input_tokens: 100, output_tokens: 1 } } }));

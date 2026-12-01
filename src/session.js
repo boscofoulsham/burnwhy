@@ -7,7 +7,7 @@
 //   { t: 'compact', ... }   the conversation was compacted: earlier history left the context
 // The attribution step replays this timeline to work out what was in context at each call.
 
-import { relative, isAbsolute } from 'node:path';
+import { win32, posix } from 'node:path';
 
 export function newSession(agent, file) {
   return {
@@ -94,13 +94,22 @@ export function nn(v) {
 
 // ---------- labels ----------
 
+const WIN = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+
+/**
+ * Path relative to the project, with "/" separators, so the same file always groups together.
+ * Windows paths are handled with path.win32 on every platform, because a transcript written on
+ * Windows can be read on macOS or Linux.
+ */
 export function shortPath(p, cwd) {
   if (!p || typeof p !== 'string') return String(p ?? '');
-  if (cwd && isAbsolute(p)) {
-    const r = relative(cwd, p);
-    if (r && !r.startsWith('..') && !isAbsolute(r)) return r.split('\\').join('/');
+  const win = WIN.test(p) || (cwd && WIN.test(cwd));
+  const P = win ? win32 : posix;
+  if (cwd && P.isAbsolute(p)) {
+    const r = P.relative(win ? win32.normalize(cwd) : cwd, win ? win32.normalize(p) : p);
+    if (r && !r.startsWith('..') && !P.isAbsolute(r)) return r.split('\\').join('/');
   }
-  return p;
+  return win ? win32.normalize(p).split('\\').join('/') : p;
 }
 
 const PKG_RUNNERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx', 'uv', 'poetry', 'pipenv', 'cargo', 'go', 'make', 'docker', 'git', 'kubectl', 'gradle', './gradlew', 'mvn', 'dotnet', 'mix', 'bundle', 'python', 'python3', 'node', 'deno']);

@@ -39,7 +39,7 @@
 //     (CHANGELOG 2.1.307), so subagent output tokens from older versions are understated.
 
 import { readdirSync, statSync, existsSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { readJsonl } from './jsonl.js';
 import {
@@ -70,7 +70,8 @@ export function listClaudeSessions(env = process.env, { projectDir } = {}) {
   const out = [];
   for (const dir of dirs) {
     for (const e of safeReaddir(dir)) {
-      if (!e.isFile() || !e.name.endsWith('.jsonl')) continue;
+      // agent-*.jsonl at the top level is the older subagent layout; those belong to a session
+      if (!e.isFile() || !e.name.endsWith('.jsonl') || /^agent-/.test(e.name)) continue;
       const p = join(dir, e.name);
       let st;
       try {
@@ -103,8 +104,8 @@ function subagentFiles(sessionPath) {
   return out.sort();
 }
 
-/** The cwd recorded in the first lines of a transcript (most lines carry it), or null. */
-export async function peekClaudeCwd(path, maxLines = 30) {
+/** The first value of a top-level string field in the first lines of a transcript, or null. */
+export async function peekField(path, field, maxLines = 60) {
   const { createReadStream } = await import('node:fs');
   const { createInterface } = await import('node:readline');
   const stream = createReadStream(path, { encoding: 'utf8' });
@@ -113,14 +114,16 @@ export async function peekClaudeCwd(path, maxLines = 30) {
   try {
     for await (const line of rl) {
       if (++n > maxLines) break;
-      if (!line.includes('"cwd"')) continue;
+      if (!line.includes(`"${field}"`)) continue;
       try {
         const o = JSON.parse(line);
-        if (o && typeof o.cwd === 'string') return o.cwd;
+        if (o && typeof o[field] === 'string') return o[field];
       } catch {
         /* partial line */
       }
     }
+  } catch {
+    /* unreadable */
   } finally {
     rl.close();
     stream.destroy();
@@ -128,43 +131,72 @@ export async function peekClaudeCwd(path, maxLines = 30) {
   return null;
 }
 
-// ---------- content sizing ----------
-
-// An image block's token cost depends on its pixel size, which the transcript does not give
-// us directly. Anthropic's vision docs put a ~1.15 megapixel image at ~1,600 tokens; we count
-// every image as that, expressed in characters at the default 4 chars/token.
-export const IMAGE_CHARS = 6400;
-
-export function blockChars(b) {
-  if (b == null) return 0;
-  if (typeof b === 'string') return b.length;
-  switch (b.type) {
-    case 'text':
-      return (b.text || '').length;
-    case 'image':
-    case 'document':
-      return IMAGE_CHARS;
-    case 'thinking':
-      return (b.thinking || '').length;
-    case 'redacted_thinking':
-      return (b.data || '').length;
-    case 'tool_reference':
-      return (b.tool_name || b.name || '').length;
-    case 'tool_use':
-    case 'server_tool_use':
-      return safeLen(b.input) + (b.name || '').length;
-    case 'tool_result':
-      return contentChars(b.content);
-    default:
-      return safeLen(b);
-  }
+/** The cwd recorded in the first lines of a transcript (most lines carry it), or null. */
+export function peekClaudeCwd(path) {
+  return peekField(path, 'cwd');
 }
 
+// ---------- content sizing ----------
+
+// An image or document block's token cost depends on its pixel size or page count, which the
+// transcript does not give us. Anthropic's vision docs put a ~1.15 megapixel image at ~1,600
+// tokens; we count every image or document block as that, expressed in characters at the default
+// 4 chars/token. A many-page PDF costs far more: the excess shows up as "not visible" content.
+export const IMAGE_CHARS = 6400;
+
+// Sizes are computed with an explicit stack, not recursion: a hostile or corrupt transcript can
+// nest tool results thousands of levels deep, which would overflow the call stack.
+const MAX_DEPTH = 64;
+
 export function contentChars(content) {
-  if (content == null) return 0;
-  if (typeof content === 'string') return content.length;
-  if (Array.isArray(content)) return content.reduce((n, b) => n + blockChars(b), 0);
-  return blockChars(content);
+  let total = 0;
+  const stack = [content, 0];
+  while (stack.length) {
+    const depth = stack.pop();
+    const v = stack.pop();
+    if (v == null) continue;
+    if (typeof v === 'string') {
+      total += v.length;
+      continue;
+    }
+    if (typeof v !== 'object' || depth > MAX_DEPTH) continue;
+    if (Array.isArray(v)) {
+      for (let i = v.length - 1; i >= 0; i--) stack.push(v[i], depth + 1);
+      continue;
+    }
+    switch (v.type) {
+      case 'text':
+        total += typeof v.text === 'string' ? v.text.length : 0;
+        break;
+      case 'image':
+      case 'document':
+        total += IMAGE_CHARS;
+        break;
+      case 'thinking':
+        total += typeof v.thinking === 'string' ? v.thinking.length : 0;
+        break;
+      case 'redacted_thinking':
+        total += typeof v.data === 'string' ? v.data.length : 0;
+        break;
+      case 'tool_reference':
+        total += String(v.tool_name || v.name || '').length;
+        break;
+      case 'tool_use':
+      case 'server_tool_use':
+        total += safeLen(v.input) + String(v.name || '').length;
+        break;
+      case 'tool_result':
+        stack.push(v.content, depth + 1);
+        break;
+      default:
+        total += safeLen(v);
+    }
+  }
+  return total;
+}
+
+export function blockChars(b) {
+  return contentChars(b);
 }
 
 function safeLen(v) {
@@ -173,8 +205,38 @@ function safeLen(v) {
   try {
     return JSON.stringify(v).length;
   } catch {
-    return 0;
+    return 0; // circular or too deep to serialise
   }
+}
+
+function oneUsage(u) {
+  const write = nn(u.cache_creation_input_tokens);
+  const cc = u.cache_creation && typeof u.cache_creation === 'object' ? u.cache_creation : null;
+  const w1h = cc ? nn(cc.ephemeral_1h_input_tokens) : 0;
+  let w5m = cc ? nn(cc.ephemeral_5m_input_tokens) : 0;
+  // Older builds reported only the total; some reported only the nested split (CHANGELOG 2.1.152).
+  const totalWrite = Math.max(write, w1h + w5m);
+  if (w1h + w5m < totalWrite) w5m += totalWrite - (w1h + w5m);
+  return { fresh: nn(u.input_tokens), write5m: w5m, write1h: w1h, read: nn(u.cache_read_input_tokens), output: nn(u.output_tokens) };
+}
+
+/**
+ * Splits one response's usage into the model requests it stands for.
+ * With the advisor tool, "Top-level usage fields reflect executor tokens only. Advisor tokens are
+ * not rolled into the top-level totals"; each sub-inference is listed in usage.iterations, advisor
+ * ones as {type:"advisor_message", model, ...} (https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool).
+ * Executor iterations ({type:"message"}) add up to the top-level numbers, so when they do we keep
+ * them as separate requests (each saw its own context size); advisor iterations are added on top.
+ */
+export function usageParts(u, model) {
+  const top = { ...oneUsage(u), model };
+  const its = Array.isArray(u.iterations) ? u.iterations.filter((x) => x && typeof x === 'object') : [];
+  if (!its.length) return [top];
+  const advisors = its.filter((x) => x.type === 'advisor_message').map((x) => ({ ...oneUsage(x), model: x.model || model, advisor: true }));
+  const execs = its.filter((x) => x.type !== 'advisor_message').map((x) => ({ ...oneUsage(x), model }));
+  const sum = (arr, k) => arr.reduce((a, p) => a + p[k], 0);
+  const matches = execs.length > 0 && ['fresh', 'read', 'output'].every((k) => sum(execs, k) === top[k]) && sum(execs, 'write5m') + sum(execs, 'write1h') === top.write5m + top.write1h;
+  return [...(matches ? execs : [top]), ...advisors];
 }
 
 const LISTING_ATTACHMENTS = new Set(['skill_listing', 'agent_listing_delta', 'mcp_instructions_delta', 'deferred_tools_delta']);
@@ -185,7 +247,9 @@ class ClaudeParser {
   constructor(file, { routeSidechains, seenMsgIds }) {
     this.s = newSession('claude', file);
     this.routeSidechains = routeSidechains;
-    this.seenMsgIds = seenMsgIds || null;
+    this.seenMsgIds = seenMsgIds || new Set();
+    this.anon = null;
+    this.errors = 0;
     this.msgCalls = new Map(); // message id -> call index
     this.blockSeen = new Set();
     this.toolUses = new Map(); // tool_use id -> {name, input}
@@ -195,6 +259,14 @@ class ClaudeParser {
   }
 
   handle(o) {
+    try {
+      this.dispatch(o);
+    } catch {
+      this.errors++; // a line we cannot make sense of is skipped, never fatal
+    }
+  }
+
+  dispatch(o) {
     if (this.routeSidechains && o.isSidechain === true) {
       const key = o.agentId || 'sidechain';
       let p = this.sidechains.get(key);
@@ -275,29 +347,44 @@ class ClaudeParser {
     const msg = o.message;
     if (!msg || typeof msg !== 'object') return;
     if (msg.model === '<synthetic>' || o.isApiErrorMessage) return; // local error stubs, never billed
-    const id = msg.id || o.requestId || o.uuid || null;
+    // Without message.id or requestId, consecutive lines of one response share identical usage;
+    // never key on the per-line uuid (each block line has its own).
+    let id = msg.id || o.requestId || null;
     const u = msg.usage;
+    if (!id && u && typeof u === 'object') {
+      const k = JSON.stringify(u) + '|' + (msg.model || '');
+      if (this.anon && this.anon.key === k) id = this.anon.id;
+      else {
+        id = `anon:${o.uuid || s.calls.length}:${k.length}`;
+        this.anon = { key: k, id };
+      }
+    }
     if (u && typeof u === 'object' && id) {
-      const write = nn(u.cache_creation_input_tokens);
-      const cc = u.cache_creation && typeof u.cache_creation === 'object' ? u.cache_creation : null;
-      let w1h = cc ? nn(cc.ephemeral_1h_input_tokens) : 0;
-      let w5m = cc ? nn(cc.ephemeral_5m_input_tokens) : 0;
-      // Older builds reported only the total; some reported only the nested split (CHANGELOG 2.1.152).
-      const totalWrite = Math.max(write, w1h + w5m);
-      if (w1h + w5m < totalWrite) w5m += totalWrite - (w1h + w5m);
-      const usage = { fresh: nn(u.input_tokens), write5m: w5m, write1h: w1h, read: nn(u.cache_read_input_tokens), output: nn(u.output_tokens) };
+      const parts = usageParts(u, msg.model);
       if (this.msgCalls.has(id)) {
         // later block of the same response: keep the latest (final) usage
-        const c = s.calls[this.msgCalls.get(id)];
-        if (c) Object.assign(c, usage);
-      } else if (this.seenMsgIds && this.seenMsgIds.has(id)) {
-        s.duplicateCalls++; // copied into this file from another session (fork/resume): counted there
-        this.msgCalls.set(id, -1);
+        const idxs = this.msgCalls.get(id);
+        if (idxs) {
+          if (idxs.length === parts.length) idxs.forEach((ci, k) => Object.assign(s.calls[ci], parts[k]));
+          else {
+            // structure changed between lines (rare): put the combined usage on the first call
+            const sum = parts.reduce((a, p) => ({ fresh: a.fresh + p.fresh, write5m: a.write5m + p.write5m, write1h: a.write1h + p.write1h, read: a.read + p.read, output: a.output + p.output }), { fresh: 0, write5m: 0, write1h: 0, read: 0, output: 0 });
+            idxs.forEach((ci, k) => Object.assign(s.calls[ci], k === 0 ? sum : { fresh: 0, write5m: 0, write1h: 0, read: 0, output: 0 }));
+          }
+        }
+      } else if (this.seenMsgIds.has(id)) {
+        s.duplicateCalls++; // already counted (another file of this session, a fork, or a resume)
+        this.msgCalls.set(id, null);
       } else {
-        if (this.seenMsgIds) this.seenMsgIds.add(id);
-        const c = pushCall(s, { ts, model: msg.model, id, ...usage });
-        s.calls[c].shape = this.currentShape;
-        this.msgCalls.set(id, c);
+        this.seenMsgIds.add(id);
+        const idxs = [];
+        for (const p of parts) {
+          const c = pushCall(s, { ts, id, ...p });
+          s.calls[c].shape = this.currentShape;
+          s.calls[c].advisor = !!p.advisor;
+          idxs.push(c);
+        }
+        this.msgCalls.set(id, idxs);
       }
     }
     const content = Array.isArray(msg.content) ? msg.content : typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : [];
@@ -329,6 +416,7 @@ class ClaudeParser {
 
   user(o, ts) {
     const s = this.s;
+    this.anon = null;
     const msg = o.message;
     if (!msg) return;
     const content = msg.content;
@@ -444,17 +532,31 @@ class ClaudeParser {
  *        responses copied between files (forks/resumes) are counted once.
  */
 export async function parseClaudeSession(path, opts = {}) {
-  const main = new ClaudeParser(path, { routeSidechains: true, seenMsgIds: opts.seenMsgIds });
+  // Always dedupe by response id, even for one session: the same response can appear inline
+  // (isSidechain) and in subagents/, or be copied in by a resume.
+  const seen = opts.seenMsgIds || new Set();
+  const main = new ClaudeParser(path, { routeSidechains: true, seenMsgIds: seen });
   const r = await readJsonl(path, (o) => main.handle(o));
   const s = main.finish();
-  s.badLines = r.bad;
-  if (!s.id) s.id = basename(path).replace(/\.jsonl$/, '');
+  s.badLines = r.bad + main.errors;
+  s.badLast = r.badLast;
+  // the file name is the session id users see and pass to --session (it equals sessionId in real files)
+  const recordedId = s.id;
+  s.id = basename(path).replace(/\.jsonl$/, '');
   const links = new Map(main.agentLinks);
-  for (const f of subagentFiles(path)) {
-    const p = new ClaudeParser(f, { routeSidechains: false, seenMsgIds: opts.seenMsgIds });
+  const files = subagentFiles(path);
+  // older layout: agent-*.jsonl next to the session file, tied to it by sessionId
+  for (const e of safeReaddir(dirname(path))) {
+    if (!e.isFile() || !/^agent-.*\.jsonl$/.test(e.name)) continue;
+    const f = join(dirname(path), e.name);
+    const sid = await peekField(f, 'sessionId');
+    if (sid && (sid === s.id || sid === recordedId)) files.push(f);
+  }
+  for (const f of files) {
+    const p = new ClaudeParser(f, { routeSidechains: false, seenMsgIds: seen });
     const rr = await readJsonl(f, (o) => p.handle(o));
     const sub = p.finish();
-    sub.badLines = rr.bad;
+    sub.badLines = rr.bad + p.errors;
     const fromName = /agent-([^/\\]+)\.jsonl$/.exec(f);
     if (!sub.agentId && fromName) sub.agentId = fromName[1];
     if (fromName && !links.has(sub.agentId) && links.has(fromName[1])) sub.agentId = fromName[1];
@@ -462,6 +564,8 @@ export async function parseClaudeSession(path, opts = {}) {
     sub.subagents = [];
     s.subagents.push(sub);
   }
+  // a subagent file that only repeats responses already counted elsewhere adds nothing
+  s.subagents = s.subagents.filter((x) => x.calls.length > 0 || x.duplicateCalls === 0);
   for (const sub of s.subagents) {
     const l = links.get(String(sub.agentId));
     const aid = String(sub.agentId);

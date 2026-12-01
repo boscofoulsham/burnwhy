@@ -45,7 +45,7 @@ class UsageError extends Error {}
 function posInt(v, name) {
   if (v === undefined) return undefined;
   const n = Number(v);
-  if (!Number.isFinite(n) || n <= 0) throw new UsageError(`--${name} needs a positive number, got "${v}"`);
+  if (!Number.isInteger(n) || n <= 0) throw new UsageError(`--${name} needs a positive whole number, got "${v}"`);
   return n;
 }
 
@@ -80,8 +80,8 @@ async function claudeLatestFor(dir, env) {
     // parents, but not your home folder or the filesystem root: a session started there is
     // probably not about this project
     if (i > 0 && (samePlace(d, home) || dirname(d) === d)) break;
-    const list = sessionsForCwd(d, env);
-    if (list.length) return list[0];
+    const ref = await newestRecordedIn(sessionsForCwd(d, env), d);
+    if (ref) return ref;
     const up = dirname(d);
     if (up === d) break;
     d = up;
@@ -91,6 +91,21 @@ async function claudeLatestFor(dir, env) {
     if (c && samePlace(dir, c)) return ref;
   }
   return null;
+}
+
+/**
+ * Different folders can encode to the same name (my-app, my_app and my.app all become -…-my-app),
+ * so check the cwd recorded inside each transcript, newest first. A transcript with no recorded
+ * cwd is used only if nothing in the folder records one that matches.
+ */
+async function newestRecordedIn(list, dir) {
+  let fallback = null;
+  for (const ref of list.slice(0, 200)) {
+    const c = await peekClaudeCwd(ref.path);
+    if (c && samePlace(c, dir)) return ref;
+    if (!c && !fallback) fallback = ref;
+  }
+  return fallback;
 }
 
 async function codexLatestFor(dir, env, limit = 300) {
@@ -178,8 +193,14 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       const since = Date.now() - opts.days * 86400000;
       let refs = [];
       if (a.agent !== 'codex') {
-        let list = a.project ? sessionsForCwd(project, env) : listClaudeSessions(env);
-        refs.push(...list.filter((r) => r.mtimeMs >= since));
+        const list = (a.project ? sessionsForCwd(project, env) : listClaudeSessions(env)).filter((r) => r.mtimeMs >= since);
+        for (const r of list) {
+          if (a.project) {
+            const c = await peekClaudeCwd(r.path);
+            if (c && !samePlace(c, project)) continue; // a different folder with the same encoded name
+          }
+          refs.push(r);
+        }
       }
       if (a.agent !== 'claude') {
         for (const r of listCodexSessions(env).filter((x) => x.mtimeMs >= since)) {
@@ -222,7 +243,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         return 1;
       }
     }
-    const s = await parseAny(ref, {});
+    const s = await parseAny(ref, { seenMsgIds: new Set() });
     const L = attribute(s, { prices });
     const findings = detectAll(L, opts);
     out.write(a.json ? JSON.stringify(sessionJson(L, findings), null, 2) + '\n' : renderSession(L, findings, opts, st));

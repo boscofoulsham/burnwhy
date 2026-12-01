@@ -38,6 +38,10 @@ test('Claude: totals equal the reported usage, and causes add up to the total ex
   assert.equal(L.totals.fresh, m.fresh + sb.fresh);
   assert.equal(L.totals.output, m.output + sb.output);
   assert.equal(L.totals.all, EXP.claude.all);
+  // exact before rounding: rounding can only move fractions of a token, never hide drift
+  const exact = L.causes.reduce((a, c) => a + c.exact, 0);
+  assert.ok(Math.abs(exact - EXP.claude.all) < 1e-6 * EXP.claude.all, `unrounded ${exact} vs ${EXP.claude.all}`);
+  assert.ok(Math.abs(L.drift) < 1e-6 * EXP.claude.all);
   assert.equal(L.causes.reduce((a, c) => a + c.tokens, 0), EXP.claude.all);
   // per kind too (unrounded)
   for (const kind of ['read', 'write', 'fresh', 'output']) {
@@ -193,4 +197,38 @@ test('garbage and empty files do not crash', async () => {
   writeFileSync(empty, '');
   assert.equal(attribute(await parseClaudeSession(empty)).totals.all, 0);
   assert.equal(attribute(await parseCodexSession(empty)).totals.all, 0);
+});
+
+test('exact totals hold when content does not explain each request (scale far from 1, hidden content)', async () => {
+  // Built in memory: visible content explains ~60% of some requests and ~300% of others, so the
+  // proportional scaling and the hidden-content cause are both exercised.
+  const { newSession, pushItem, pushCall } = await import('../src/session.js');
+  const s = newSession('claude', 'mem');
+  let prev = 0;
+  const sizes = [4000, 9000, 1000, 30000, 2000, 500, 12000, 7000];
+  sizes.forEach((chars, i) => {
+    pushItem(s, { cat: 'shell', group: `cmd${i % 3}`, chars });
+    const T = 3000 + Math.round((i % 2 ? 3 : 0.6) * 0.25 * sizes.slice(0, i + 1).reduce((a, b) => a + b, 0));
+    const read = Math.min(prev, T);
+    pushCall(s, { ts: new Date(Date.UTC(2026, 10, 30, 10, i)).toISOString(), model: 'claude-sonnet-4-5', fresh: 5, read, write5m: Math.max(0, T - read - 5), output: 40 + i });
+    prev = T;
+  });
+  const L = attribute(s);
+  const total = s.calls.reduce((a, c) => a + c.fresh + c.write5m + c.read + c.output, 0);
+  assert.equal(L.totals.all, total);
+  assert.ok(L.calls.some((c) => Math.abs(c.scale - 1) > 0.2));
+  // requests the content explains less than 1/1.5 of are not inflated: the excess is "hidden"
+  assert.ok(L.calls.every((c) => c.scale <= 1.5 + 1e-9), L.calls.map((c) => c.scale).join(','));
+  const hidden = L.causes.find((c) => c.cat === 'hidden');
+  assert.ok(hidden && hidden.exact > 0);
+  assert.ok(L.confidence.hidden > 0 && L.confidence.worst);
+  for (const kind of ['read', 'write', 'fresh', 'output']) {
+    const sum = L.causes.reduce((a, c) => a + c[kind], 0);
+    assert.ok(Math.abs(sum - L.totals[kind]) < 1e-6 * Math.max(1, L.totals[kind]), `${kind}: ${sum} vs ${L.totals[kind]}`);
+  }
+  assert.ok(Math.abs(L.causes.reduce((a, c) => a + c.exact, 0) - total) < 1e-6 * total);
+  // per item: what the items got is what the requests' visible share was
+  const itemSum = [...L.items.read, ...L.items.write, ...L.items.fresh].reduce((a, b) => a + b, 0);
+  const visible = L.causes.filter((c) => c.items && c.items.length).reduce((a, c) => a + c.exact, 0);
+  assert.ok(Math.abs(itemSum - visible) < 1e-6 * total);
 });
