@@ -3,7 +3,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, existsSync, realpathSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +28,8 @@ function copyTree(src, dst, transform) {
 }
 
 before(() => {
-  const base = mkdtempSync(join(tmpdir(), 'burnwhy-e2e-'));
+  // realpath: on macOS the temp dir is a symlink (/var -> /private/var) and the CLI sees the real path
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'burnwhy-e2e-')));
   HOME = join(base, 'home');
   PROJECT = join(base, 'work', 'shop-api');
   EMPTY = join(base, 'work', 'empty-project');
