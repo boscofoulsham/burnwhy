@@ -8,14 +8,20 @@
 //   1. Context = fixed part (system prompt + tool definitions, when the transcript records them)
 //               + every item since the last compaction, in order.
 //   2. Each item's size is estimated from its characters at k tokens/char. k and an unseen fixed
-//      baseline B are fitted per session by least squares on (context chars, reported input) over
-//      all requests, so the estimate is calibrated against the API's own counts.
-//   3. The request's reported input total T is then shared out: B first, the rest across the items
-//      in proportion to their estimated size. This makes the shares add up to T exactly.
-//   4. Because a prompt cache always matches a prefix, the oldest content is what was read from
+//      baseline B are fitted per session by least squares on (context chars, reported input), so
+//      the estimate is calibrated against the API's own counts.
+//   3. Content the transcript does not show (a PDF's pages, an image's pixels) appears as a step:
+//      one request reports far more input than the content added since the previous request
+//      explains, and the extra stays on every later request until compaction. Such steps are found
+//      request by request, kept out of the fit (so they don't inflate k), and charged to their own
+//      "not shown" cause on every request that carried them.
+//   4. The request's reported input total T is then shared out: B first, then the hidden steps,
+//      the rest across the items in proportion to their estimated size. The shares add up to T
+//      exactly.
+//   5. Because a prompt cache always matches a prefix, the oldest content is what was read from
 //      cache; we walk the context front to back and assign cache_read first, then cache_write,
 //      then uncached input. That gives every cause its own read/write/uncached split.
-//   5. Output tokens go to "Model output". Subagents are attributed on their own and enter the
+//   6. Output tokens go to "Model output". Subagents are attributed on their own and enter the
 //      parent as one cause each.
 //
 // An item that stays in context is paid for on every later request: a 7k-token log printed early
@@ -46,6 +52,7 @@ const CAT_NAMES = {
   output: 'Model output (billed as output)',
   hidden: 'Not visible in the transcript',
   advisor: 'Advisor consultations',
+  server_compaction: 'Server-side compaction',
   subagent: 'Subagents',
 };
 export function catName(cat) {
@@ -143,15 +150,88 @@ export function calibrate(points) {
   return { k, B: Math.min(B, minT), method: 'fit' };
 }
 
-// When the visible content explains less than 1/HIDDEN_RATIO of a request's input, the excess is
-// not spread over visible causes (that would blame them for content we cannot see, such as PDFs or
-// server-side expansions); it goes to its own "not visible in the transcript" cause instead.
+// When a request's input is more than HIDDEN_RATIO times what its visible content explains, the
+// visible causes are charged at most HIDDEN_RATIO times their estimated size and only the excess
+// goes to its own "not visible in the transcript" cause (charging it all to visible causes would
+// blame them for content we cannot see). Capping at the ratio, rather than switching to 1x above
+// it, keeps every visible cause's share continuous as the reported input grows.
 export const HIDDEN_RATIO = 1.5;
 // Largest fixed overhead per request we are willing to label "system prompt + tool definitions"
 // without seeing it. Claude Code's own is typically 15-35k tokens (HN: "sends 33k tokens before
 // reading the prompt"), more with many MCP tools loaded upfront.
 export const MAX_UNSEEN = 50000;
 export const MAX_UNSEEN_WITH_SHAPE = 20000;
+
+// A hidden step: one request's input rises by at least STEP_MIN tokens (and 2% of the request)
+// more than its newly visible content explains, by more than STEP_VISIBLE_RATIO times that visible
+// content, and the rise is still there on the next request. The part above that bar is hidden. A 20-page PDF (~40k tokens) passes
+// easily; one image (~1.6k, already counted as a ~1.6k block) does not need to. The ratio keeps
+// dense but visible content, such as a minified bundle at 2-3x the session's average density, from
+// being mistaken for hidden content.
+export const STEP_MIN = 3000;
+export const STEP_VISIBLE_RATIO = 2;
+const STEP_REF = 5; // a one-off dip below the median of this many earlier requests is ignored
+
+function median(a) {
+  const b = [...a].sort((x, y) => x - y);
+  return b.length ? b[b.length >> 1] : 0;
+}
+
+/**
+ * Finds hidden steps for a given k. Returns, per request in ctx, the hidden level carried (sum of
+ * the segment's steps so far) and the steps themselves (where in the history they sit).
+ */
+export function findSteps(ctx, k) {
+  const level = new Float64Array(ctx.length);
+  const steps = [];
+  const live = (p) => !p.side && p.T > 0;
+  // next request of the same segment, for the persistence check
+  const next = new Int32Array(ctx.length).fill(-1);
+  for (let i = ctx.length - 1, nx = -1, seg = null; i >= 0; i--) {
+    if (!live(ctx[i])) continue;
+    if (ctx[i].segment !== seg) {
+      seg = ctx[i].segment;
+      nx = -1;
+    }
+    next[i] = nx;
+    nx = i;
+  }
+  let seg = null, H = 0, prev = -1, ref = [];
+  for (let i = 0; i < ctx.length; i++) {
+    const p = ctx[i];
+    if (!live(p)) continue;
+    if (p.segment !== seg) {
+      seg = p.segment;
+      H = 0;
+      prev = -1;
+      ref = [];
+    }
+    const R = p.T - k * p.x;
+    if (prev >= 0) {
+      // the level before this request: the previous request's, unless that was a one-off dip
+      const base = Math.max(ref[ref.length - 1], median(ref));
+      const h = R - H - base;
+      const vis = Math.max(0, k * (p.x - ctx[prev].x));
+      const bar = Math.max(STEP_MIN, 0.02 * p.T, STEP_VISIBLE_RATIO * vis);
+      if (h > bar) {
+        const j = next[i];
+        const stays = j < 0 || ctx[j].T - k * ctx[j].x - H - base >= 0.5 * h;
+        if (stays) {
+          // only the part above the bar is called hidden; the rest is treated like any other
+          // variation and shared over visible content. So a step just over the bar moves almost
+          // nothing, and no visible cause gets less when a request reports more input.
+          H += h - bar;
+          steps.push({ i, size: h - bar, segment: seg, pos: ctx[prev].n });
+        }
+      }
+    }
+    level[i] = H;
+    ref.push(R - H);
+    if (ref.length > STEP_REF) ref.shift();
+    prev = i;
+  }
+  return { level, steps };
+}
 
 /**
  * @param {object} s parsed session
@@ -170,11 +250,12 @@ export function attribute(s, opts = {}) {
   };
   const zero = () => ({ read: 0, write: 0, fresh: 0, output: 0, cost: 0, carried: 0 });
   const base = zero();
-  const hidden = zero();
-  const advisor = zero();
+  const hidden = zero(); // content the transcript does not show (steps, and requests over the ratio)
+  const overFixed = zero(); // an inferred fixed part bigger than a system prompt + tools plausibly is
+  const side = { advisor: zero(), compaction: zero() };
   const output = { tokens: 0, cost: 0 };
 
-  // pass 1: calibration points (requests the transcript's content can explain)
+  // pass 1: context size of each request
   const ctx = [];
   let runs = [];
   for (const r of replay(s)) {
@@ -182,9 +263,20 @@ export function attribute(s, opts = {}) {
     const c = s.calls[r.c];
     const T = c.fresh + c.write5m + c.write1h + c.read;
     const x = (r.fixed ? r.fixed.cum[r.fn] : 0) + r.hist.cum[r.n];
-    ctx.push({ ...r, x, T, advisor: !!c.advisor });
+    ctx.push({ ...r, x, T, side: c.side || (c.advisor ? 'advisor' : null) });
   }
-  const cal = calibrate(ctx.filter((p) => p.T > 0 && !p.advisor));
+  // fit k and B, find hidden steps with that k, refit without them, until the steps settle
+  const fitOn = (level) => calibrate(ctx.flatMap((p, i) => (p.T > 0 && !p.side ? [{ x: p.x, T: p.T - (level ? level[i] : 0) }] : [])));
+  let cal = fitOn(null);
+  let st = findSteps(ctx, cal.k);
+  for (let it = 0; it < 4 && st.steps.length; it++) {
+    const cal2 = fitOn(st.level);
+    const st2 = findSteps(ctx, cal2.k);
+    const same = st2.steps.length === st.steps.length && st2.steps.every((x, j) => x.i === st.steps[j].i);
+    cal = cal2;
+    st = st2;
+    if (same) break;
+  }
   const { k, B } = cal;
   const hasShape = s.shapes.size > 0;
 
@@ -192,7 +284,8 @@ export function attribute(s, opts = {}) {
   const perCall = [];
   let priced = 0, unpriced = 0;
   const unpricedModels = new Set();
-  for (const r of ctx) {
+  for (let ci = 0; ci < ctx.length; ci++) {
+    const r = ctx[ci];
     const c = s.calls[r.c];
     const T = r.T;
     const rate = prices ? ratesFor(prices, c.model, T) : null;
@@ -205,26 +298,28 @@ export function attribute(s, opts = {}) {
     }
     const wRate = rate ? (c.write5m + c.write1h > 0 ? (c.write5m * rate.write5m + c.write1h * rate.write1h) / (c.write5m + c.write1h) : rate.write5m) : 0;
     const write = c.write5m + c.write1h;
-    if (r.advisor) {
-      // advisor sub-inferences read their own transcript copy; we only know their totals
-      advisor.read += c.read;
-      advisor.write += write;
-      advisor.fresh += c.fresh;
-      advisor.output += c.output;
-      if (rate) advisor.cost += c.read * rate.read + write * wRate + c.fresh * rate.input + c.output * rate.output;
-      advisor.carried++;
+    if (r.side) {
+      // advisor and server-side compaction sub-inferences read their own copy of the context;
+      // we only know their totals
+      const a = side[r.side] || side.advisor;
+      a.read += c.read;
+      a.write += write;
+      a.fresh += c.fresh;
+      a.output += c.output;
+      if (rate) a.cost += c.read * rate.read + write * wRate + c.fresh * rate.input + c.output * rate.output;
+      a.carried++;
       continue;
     }
     const S = r.x * k;
-    let b = Math.min(B, T);
-    let scale, unexplained = 0;
+    // hidden steps carried by this request, never more than what its visible content leaves over
+    const H = Math.min(st.level[ci], Math.max(0, T - Math.min(B, T) - S));
+    const Tv = T - H;
+    let b = Math.min(B, Tv);
+    let scale;
     if (S <= 0) {
-      b = T;
+      b = Tv;
       scale = 0;
-    } else if (T - b > HIDDEN_RATIO * S) {
-      scale = 1;
-      unexplained = T - b - S;
-    } else scale = (T - b) / S;
+    } else scale = Math.min(HIDDEN_RATIO, (Tv - b) / S);
     const f = k * scale; // tokens per character for this request
     // token-space regions, oldest content first: cache read, then cache write, then uncached
     const regions = [
@@ -241,36 +336,29 @@ export function attribute(s, opts = {}) {
         }
       }
     };
+    const hiddenBefore = hidden.read + hidden.write + hidden.fresh + overFixed.read + overFixed.write + overFixed.fresh;
     // The inferred fixed part is plausible as a system prompt + tool definitions only up to a
-    // point; beyond that it is more likely hidden content (a PDF in the first message, say), so the
-    // excess is reported as not visible rather than labelled as system prompt.
+    // point; beyond that it is more likely something else (a large tool set, a PDF in the first
+    // message), so the excess gets its own line rather than the system prompt's.
     const bSys = Math.min(b, hasShape ? MAX_UNSEEN_WITH_SHAPE : MAX_UNSEEN);
     split(0, bSys, base);
     if (bSys > 0) base.carried++;
-    if (b > bSys) {
-      split(bSys, b, hidden);
-      hidden.carried++;
-    }
+    if (b > bSys) split(bSys, b, overFixed);
     let pos = b;
-    const segs = [];
-    if (r.fixed && r.fn) segs.push([r.fixed, r.fn]);
-    if (r.n) segs.push([r.hist, r.n]);
-    for (const [run, n] of segs) {
-      const len = run.cum[n] * f;
-      const d = diffs(run);
-      rangeAdd(d.cnt, 0, n, 1);
-      if (run.seen < n) {
-        for (let j = run.seen; j < n; j++) if (acc.firstCall[run.idx[j]] < 0) acc.firstCall[run.idx[j]] = perCall.length;
-        run.seen = n;
-      }
+    // assigns run items [jA, jB) to the token range starting at pos
+    const place = (run, jA, jB) => {
+      if (jB <= jA) return;
+      const cA = run.cum[jA];
+      const len = (run.cum[jB] - cA) * f;
       if (len > 0) {
+        const d = diffs(run);
         for (const [kind, r0, r1, pr] of regions) {
           const a = Math.max(pos, r0), z = Math.min(pos + len, r1);
           if (z <= a) continue;
-          const ca = (a - pos) / f, cz = (z - pos) / f; // character positions within the run
-          const j0 = locate(run.cum, ca, n), j1 = locate(run.cum, cz, n);
+          const ca = cA + (a - pos) / f, cz = cA + (z - pos) / f; // character positions within the run
+          const j0 = locate(run.cum, ca, jB), j1 = locate(run.cum, cz, jB);
           const direct = (j, chars) => {
-            if (j >= n || chars <= 0) return;
+            if (j >= jB || chars <= 0) return;
             const i = run.idx[j];
             acc[kind][i] += chars * f;
             acc.cost[i] += chars * f * pr;
@@ -285,9 +373,38 @@ export function attribute(s, opts = {}) {
         }
       }
       pos += len;
+    };
+    const touch = (run, n) => {
+      rangeAdd(diffs(run).cnt, 0, n, 1);
+      if (run.seen < n) {
+        for (let j = run.seen; j < n; j++) if (acc.firstCall[run.idx[j]] < 0) acc.firstCall[run.idx[j]] = perCall.length;
+        run.seen = n;
+      }
+    };
+    if (r.fixed && r.fn) {
+      touch(r.fixed, r.fn);
+      place(r.fixed, 0, r.fn);
     }
+    if (r.n) touch(r.hist, r.n);
+    // history, with each hidden step at the point in the history where it entered
+    let j = 0, left = H;
+    if (left > 0) {
+      for (const stp of st.steps) {
+        if (stp.segment !== r.segment || stp.i > ci || left <= 0) continue;
+        const at = Math.min(stp.pos, r.n);
+        place(r.hist, j, at);
+        j = Math.max(j, at);
+        const amt = Math.min(stp.size, left);
+        split(pos, pos + amt, hidden);
+        pos += amt;
+        left -= amt;
+      }
+    }
+    place(r.hist, j, r.n);
     split(pos, T, hidden);
-    if (unexplained > 0) hidden.carried++;
+    const unexplained = hidden.read + hidden.write + hidden.fresh + overFixed.read + overFixed.write + overFixed.fresh - hiddenBefore;
+    if (b > bSys) overFixed.carried++;
+    if (unexplained - (b - bSys) > 1e-9) hidden.carried++;
     output.tokens += c.output;
     if (rate) output.cost += c.output * rate.output;
     perCall.push({
@@ -303,7 +420,7 @@ export function attribute(s, opts = {}) {
       shape: c.shape,
       segment: r.segment,
       scale,
-      unexplained: (T - pos > 1e-9 ? T - pos : 0) + (b - bSys),
+      unexplained: unexplained > 1e-9 ? unexplained : 0,
       contextItems: r.fn + r.n,
     });
   }
@@ -352,8 +469,16 @@ export function attribute(s, opts = {}) {
     x.perCall = B;
   }
   if (hidden.read + hidden.write + hidden.fresh > 0) {
-    const x = addCause('hidden|', 'hidden', 'Content the transcript does not show (PDFs, images, server-side)', hidden);
+    const label = s.agent === 'codex'
+      ? 'Content the rollout does not show (images, encrypted reasoning, server-side)'
+      : 'Content the transcript does not show (PDFs, images, server-side)';
+    const x = addCause('hidden|', 'hidden', label, hidden);
     x.count = hidden.carried;
+  }
+  if (overFixed.read + overFixed.write + overFixed.fresh > 0) {
+    // what this is depends on the agent: a large tool set, MCP schemas or a file attached at the start
+    const x = addCause('hidden|fixed', 'hidden', 'Fixed context above the expected size (not in the transcript)', overFixed);
+    x.count = overFixed.carried;
   }
   for (let i = 0; i < N; i++) {
     const it = s.items[i];
@@ -365,9 +490,13 @@ export function attribute(s, opts = {}) {
     if (acc.carried[i] > x.maxCarried) x.maxCarried = acc.carried[i];
   }
   if (output.tokens > 0) addCause('output|', 'output', 'Model output (replies, thinking, tool calls)', { output: output.tokens, cost: output.cost });
-  if (advisor.carried > 0) {
-    const x = addCause('advisor|', 'advisor', 'Advisor consultations (/advisor)', advisor);
-    x.count = advisor.carried;
+  if (side.advisor.carried > 0) {
+    const x = addCause('advisor|', 'advisor', 'Advisor consultations (/advisor)', side.advisor);
+    x.count = side.advisor.carried;
+  }
+  if (side.compaction.carried > 0) {
+    const x = addCause('server_compaction|', 'server_compaction', 'Server-side compaction (usage.iterations)', side.compaction);
+    x.count = side.compaction.carried;
   }
 
   // subagents
@@ -387,9 +516,9 @@ export function attribute(s, opts = {}) {
     totals.fresh += c.fresh;
     totals.output += c.output;
   }
-  let cost = base.cost + hidden.cost + output.cost + advisor.cost;
+  let cost = base.cost + hidden.cost + overFixed.cost + output.cost + side.advisor.cost + side.compaction.cost;
   for (let i = 0; i < N; i++) cost += acc.cost[i];
-  let hiddenAll = hidden.read + hidden.write + hidden.fresh;
+  let hiddenAll = hidden.read + hidden.write + hidden.fresh + overFixed.read + overFixed.write + overFixed.fresh;
   for (const sl of subs) {
     totals.read += sl.totals.read;
     totals.write += sl.totals.write;
@@ -421,7 +550,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape },
+    calibration: { ...cal, hasShape, steps: st.steps.length },
     calls: perCall,
     items: acc,
     causes,

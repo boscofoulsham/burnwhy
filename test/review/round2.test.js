@@ -1,7 +1,7 @@
 // Independent review, round 2: new variants of the round-1 findings, realistic transcripts,
 // Codex sub-agent rollouts and scale. Tests marked { todo } reproduce an open finding from
 // burnwhy.review2.md: they run and fail, and node:test reports them as TODO without failing
-// the suite. When a finding is fixed, remove its todo flag.
+// the suite. When a finding is fixed, remove its todo flag. (R2-M1, R2-L1 and R2-L2 are fixed.)
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -253,7 +253,7 @@ test('round2: content that is visible but denser than average is not moved into 
 
 // Finding R2-M1: a PDF attached mid-session is silently spread over visible causes.
 test('round2: a 20-page PDF attached mid-session is reported as content the transcript does not show',
-  { todo: 'R2-M1: calibration absorbs the PDF into k, so the 1.5x check never fires' }, async () => {
+  async () => {
     const { home, cwd } = setup();
     const g = claudeSession({ home, cwd, steps: standardSteps({ pdfAt: 16 }) });
     const L = attribute(await parseClaudeSession(g.file));
@@ -267,32 +267,80 @@ test('round2: a 20-page PDF attached mid-session is reported as content the tran
     assert.ok(npm < 1.2 * g.truth['npm test'], `npm test inflated: ${Math.round(npm)} vs true ${Math.round(g.truth['npm test'])}`);
   });
 
-test('round2: the PDF case at least shows its effect in the fitted rate (k far above 0.25-0.35 tokens/char)', async () => {
-  // documents the symptom R2-M1 leaves behind: the footer then claims ~2.4 chars/token
+test('round2: a PDF mid-session no longer inflates the fitted rate (k stays at the content\'s 0.25-0.35 tokens/char)', async () => {
+  // R2-M1's symptom was k ~0.43 (the footer claimed ~2.3 chars/token) with no hidden content
   const { home, cwd } = setup();
   const g = claudeSession({ home, cwd, steps: standardSteps({ pdfAt: 16 }) });
   const L = attribute(await parseClaudeSession(g.file));
-  assert.ok(L.calibration.k > 0.38, `k=${L.calibration.k}`);
-  assert.ok(L.confidence.hiddenShare < 0.05);
+  assert.ok(L.calibration.k > 0.25 && L.calibration.k < 0.35, `k=${L.calibration.k}`);
+  assert.equal(L.calibration.steps, 1);
+  assert.ok(L.confidence.hiddenShare >= 0.05);
+  // the PDF tokens are charged on every request that carried it, and on no request before it
+  const pdfReq = L.calls.findIndex((c) => c.unexplained > 20000);
+  assert.ok(pdfReq > 10, `first request with the PDF: ${pdfReq}`);
+  assert.ok(L.calls.slice(0, pdfReq).every((c) => c.unexplained < 1000));
+  assert.ok(L.calls.slice(pdfReq).every((c) => c.unexplained > 30000));
+});
+
+test('round2: hidden content stops being charged after a compaction, and two PDFs are both found', async () => {
+  const { home, cwd } = setup();
+  const steps = standardSteps({ n: 40, pdfAt: 8, compactAt: 20 });
+  steps.splice(steps.findIndex((x) => x.k === 'compact') + 8, 0, { k: 'pdf', pages: 12 });
+  const g = claudeSession({ home, cwd, steps });
+  const L = attribute(await parseClaudeSession(g.file));
+  assert.equal(L.calibration.steps, 2);
+  const hidden = L.causes.filter((c) => c.cat === 'hidden').reduce((a, c) => a + c.exact, 0);
+  // most of the PDFs' tokens; the rest is their ~1.6k-token visible block each, plus each step's
+  // bar (the part that cannot be told apart from dense visible content), spread over visible causes
+  assert.ok(hidden > 0.6 * g.truth.PDF && hidden < g.truth.PDF, `hidden ${Math.round(hidden)} vs PDFs ${Math.round(g.truth.PDF)}`);
+  // right after the compaction nothing is hidden (the first PDF left with the old history)
+  const seg1 = L.calls.findIndex((c) => c.segment === 1);
+  assert.ok(L.calls[seg1].unexplained < 1000 && L.calls[seg1 + 1].unexplained < 1000);
+  assert.ok(Math.abs(sumExact(L) - L.totals.all) < 1e-6 * L.totals.all);
+});
+
+test('round2: a one-off dip in reported input does not create hidden content on the next request', async () => {
+  const { newSession, pushItem, pushCall } = await import('../../src/session.js');
+  const s = newSession('claude', 'mem');
+  let x = 0;
+  for (let i = 0; i < 30; i++) {
+    pushItem(s, { cat: 'shell', group: 'c' + i, label: 'Shell: c' + i, chars: 4000 });
+    x += 4000;
+    // request 15 reports far less than its context (a side request), then things go back to normal
+    pushCall(s, { model: 'claude-sonnet-4-6', fresh: 0, read: 0, write5m: Math.round(0.25 * x * (i === 15 ? 0.2 : 1)), output: 10 });
+  }
+  const L = attribute(s);
+  assert.equal(L.calibration.steps, 0);
+  assert.ok(L.confidence.hidden < 1, `hidden ${L.confidence.hidden}`);
 });
 
 // Finding R2-L: the 1.5x switch is a cliff: slightly more unexplained input can take a third off a visible cause.
 test('round2: a visible cause never gets less when its request reports more input',
-  { todo: 'R2-L1: hidden-content threshold is discontinuous at 1.5x' }, async () => {
+  async () => {
     const { newSession, pushItem, pushCall } = await import('../../src/session.js');
     // 30 requests whose content explains them exactly, then the last one reports `ratio` times
     // its visible content
-    const got = (ratio) => {
+    const got = (ratio, chars = 4000) => {
       const s = newSession('claude', 'mem');
       let x = 0;
       for (let i = 0; i < 30; i++) {
-        pushItem(s, { cat: 'shell', group: 'c' + i, label: 'Shell: c' + i, chars: 4000 });
-        x += 4000;
+        pushItem(s, { cat: 'shell', group: 'c' + i, label: 'Shell: c' + i, chars });
+        x += chars;
         pushCall(s, { model: 'claude-sonnet-4-6', fresh: 0, read: 0, write5m: Math.round(0.25 * x * (i === 29 ? ratio : 1)), output: 10 });
       }
       return attribute(s).causes.find((c) => c.label === 'Shell: c0').exact;
     };
     assert.ok(got(1.65) >= got(1.55), `${got(1.55)} -> ${got(1.65)}`);
+    // and across the whole range in small steps: with big requests the excess becomes a hidden
+    // step; with small ones (under the step's 3k-token floor) it crosses the 1.5x line instead
+    for (const chars of [4000, 100]) {
+      let last = -Infinity;
+      for (let r = 1.0; r <= 2.5; r += 0.05) {
+        const v = got(r, chars);
+        assert.ok(v >= last - 1e-6, `${chars} chars/item: drop at ${r.toFixed(2)}: ${last} -> ${v}`);
+        last = v;
+      }
+    }
   });
 
 // ---------------------------------------------------------------- advisor and iterations
@@ -327,7 +375,7 @@ test('round2: iterations of type "fallback_message" count as executor requests',
 // "sum across all entries in the usage.iterations array"). Claude Code 2.1.333's own usage code
 // treats "compaction" like "advisor_message" (an extra iteration).
 test('round2: a "compaction" iteration in usage.iterations is counted on top of the executor usage',
-  { todo: 'R2-L2: compaction iterations are dropped (treated as executor, sums mismatch, falls back to top-level)' }, async () => {
+  async () => {
     const d = tmp('bw-review2-');
     const u = { input_tokens: 23000, output_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
       iterations: [{ type: 'compaction', input_tokens: 180000, output_tokens: 3500 }, { type: 'message', input_tokens: 23000, output_tokens: 1000 }] };
@@ -337,6 +385,12 @@ test('round2: a "compaction" iteration in usage.iterations is counted on top of 
     ]);
     const L = attribute(await parseClaudeSession(p));
     assert.equal(L.totals.all, 180000 + 3500 + 23000 + 1000);
+    // it gets its own cause, and the executor request is not blamed for it
+    const comp = L.causes.find((c) => c.cat === 'server_compaction');
+    assert.ok(comp, 'server-side compaction cause');
+    assert.equal(comp.tokens, 183500);
+    assert.equal(L.calls.length, 1, 'one executor request shared out over the context');
+    assert.equal(sumExact(L).toFixed(3), L.totals.all.toFixed(3));
   });
 
 test('round2: advisor iterations that only appear on a later block line still count, totals exact', async () => {

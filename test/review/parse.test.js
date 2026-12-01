@@ -410,7 +410,34 @@ test('review: unrounded per-kind attribution matches the totals when content doe
     lines.push(toolResult(`t${i}`, 'z'.repeat(800 + 400 * i), { sec: i }));
   }
   const L = await ledger(writeJsonl(file(d), lines));
+  // (builder, after R2-M1) each request here adds ~9k tokens the transcript does not show, so these
+  // are now found as hidden steps rather than spread by scale; the variant below keeps scale != 1
+  assert.ok(L.calls.some((c) => Math.abs(c.scale - 1) > 0.2 || c.unexplained > 0), 'fixture really is not explained by its content');
+  for (const kind of ['read', 'write', 'fresh', 'output']) {
+    const sum = L.causes.reduce((a, c) => a + c[kind], 0);
+    assert.ok(Math.abs(sum - L.totals[kind]) < 1e-6 * Math.max(1, L.totals[kind]), `${kind}: ${sum} vs ${L.totals[kind]}`);
+  }
+  const exact = L.causes.reduce((a, c) => a + c.exact, 0);
+  assert.ok(Math.abs(exact - L.totals.all) < 1e-6 * L.totals.all, `exact ${exact} vs ${L.totals.all}`);
+  assert.equal(L.totals.all, sumUsage(us));
+});
+
+test('review (builder variant): unrounded per-kind attribution matches the totals when requests alternate above and below their content (scale != 1, no steps)', async () => {
+  const d = tmp();
+  const lines = [userText('go'.repeat(500))];
+  const us = [];
+  let x = 1000;
+  for (let i = 0; i < 10; i++) {
+    x += 2000 + 400 * i;
+    const T = Math.round(0.25 * x * (i % 2 ? 1.3 : 0.75));
+    const u = usage(7, Math.max(0, T - 7 - 1000 * i), Math.min(1000 * i, T - 7), 15);
+    us.push(u);
+    lines.push(toolUse(`m${i}`, `t${i}`, 'Bash', { command: `make step${i}` }, u, { sec: i }));
+    lines.push(toolResult(`t${i}`, 'z'.repeat(2000 + 400 * (i + 1) - 40), { sec: i }));
+  }
+  const L = await ledger(writeJsonl(file(d), lines));
   assert.ok(L.calls.some((c) => Math.abs(c.scale - 1) > 0.2), 'fixture really has scale != 1');
+  assert.equal(L.calibration.steps, 0);
   for (const kind of ['read', 'write', 'fresh', 'output']) {
     const sum = L.causes.reduce((a, c) => a + c[kind], 0);
     assert.ok(Math.abs(sum - L.totals[kind]) < 1e-6 * Math.max(1, L.totals[kind]), `${kind}: ${sum} vs ${L.totals[kind]}`);

@@ -226,17 +226,24 @@ function oneUsage(u) {
  * not rolled into the top-level totals"; each sub-inference is listed in usage.iterations, advisor
  * ones as {type:"advisor_message", model, ...} (https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool).
  * Executor iterations ({type:"message"}) add up to the top-level numbers, so when they do we keep
- * them as separate requests (each saw its own context size); advisor iterations are added on top.
+ * them as separate requests (each saw its own context size); advisor and compaction iterations
+ * are added on top.
  */
+// Server-side compaction iterations are not in the top-level usage either: "The top-level
+// input_tokens and output_tokens do not include compaction iteration usage"; to get the total,
+// "sum across all entries in the usage.iterations array"
+// (https://platform.claude.com/docs/en/build-with-claude/compaction-threshold).
+const SIDE_ITERATIONS = { advisor_message: 'advisor', compaction: 'compaction' };
+
 export function usageParts(u, model) {
   const top = { ...oneUsage(u), model };
   const its = Array.isArray(u.iterations) ? u.iterations.filter((x) => x && typeof x === 'object') : [];
   if (!its.length) return [top];
-  const advisors = its.filter((x) => x.type === 'advisor_message').map((x) => ({ ...oneUsage(x), model: x.model || model, advisor: true }));
-  const execs = its.filter((x) => x.type !== 'advisor_message').map((x) => ({ ...oneUsage(x), model }));
+  const extras = its.filter((x) => SIDE_ITERATIONS[x.type]).map((x) => ({ ...oneUsage(x), model: x.model || model, side: SIDE_ITERATIONS[x.type], advisor: x.type === 'advisor_message' }));
+  const execs = its.filter((x) => !SIDE_ITERATIONS[x.type]).map((x) => ({ ...oneUsage(x), model }));
   const sum = (arr, k) => arr.reduce((a, p) => a + p[k], 0);
   const matches = execs.length > 0 && ['fresh', 'read', 'output'].every((k) => sum(execs, k) === top[k]) && sum(execs, 'write5m') + sum(execs, 'write1h') === top.write5m + top.write1h;
-  return [...(matches ? execs : [top]), ...advisors];
+  return [...(matches ? execs : [top]), ...extras];
 }
 
 const LISTING_ATTACHMENTS = new Set(['skill_listing', 'agent_listing_delta', 'mcp_instructions_delta', 'deferred_tools_delta']);
@@ -382,6 +389,7 @@ class ClaudeParser {
           const c = pushCall(s, { ts, id, ...p });
           s.calls[c].shape = this.currentShape;
           s.calls[c].advisor = !!p.advisor;
+          s.calls[c].side = p.side || null;
           idxs.push(c);
         }
         this.msgCalls.set(id, idxs);
