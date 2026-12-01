@@ -2,6 +2,7 @@
 import { basename } from 'node:path';
 import { catName } from './attribute.js';
 import { fmtTokens, fmtDuration, pct, plural, findMisses } from './patterns.js';
+import { clean } from './session.js';
 
 const SPARK = '▁▂▃▄▅▆▇█';
 
@@ -88,9 +89,9 @@ export function renderSession(L, findings, opts, st) {
   const s = L.session;
   const t = L.totals;
   const lines = [];
-  const proj = s.cwd ? basename(s.cwd) : '';
+  const proj = s.cwd ? clean(basename(s.cwd)) : '';
   const dur = s.start && s.end ? fmtDuration(s.end - s.start) : '';
-  lines.push(st.bold(`burnwhy`) + `  ${agentName(s.agent)} session ${String(s.id).slice(0, 8)}${proj ? `  ${proj}` : ''}  ${fmtTime(s.start)}${dur ? ` (${dur})` : ''}`);
+  lines.push(st.bold(`burnwhy`) + `  ${agentName(s.agent)} session ${clean(String(s.id).slice(0, 8))}${proj ? `  ${proj}` : ''}  ${fmtTime(s.start)}${dur ? ` (${dur})` : ''}`);
   const models = [...s.models].filter((m) => m !== 'unknown');
   const meta = [models.join(', ') || 'model unknown', plural(L.calls.length, 'request')];
   if (L.subagents.length) meta.push(plural(L.subagents.length, 'subagent'));
@@ -180,7 +181,7 @@ export function renderDays(R, opts, st) {
   for (const L of [...R.ledgers].sort((a, b) => b.totals.all - a.totals.all).slice(0, 5)) {
     const s = L.session;
     const top = L.causes.find((c) => c.tokens > 0);
-    lines.push(`  ${fmtTime(s.start)}  ${pad(s.cwd ? basename(s.cwd) : '?', 18)} ${pad(fmtTokens(L.totals.all), 7, true)}  ${st.dim(`${agentName(s.agent)} ${String(s.id).slice(0, 8)}  top: ${top ? top.label : '-'}`)}`);
+    lines.push(`  ${fmtTime(s.start)}  ${pad(s.cwd ? clean(basename(s.cwd)) : '?', 18)} ${pad(fmtTokens(L.totals.all), 7, true)}  ${st.dim(`${agentName(s.agent)} ${clean(String(s.id).slice(0, 8))}  top: ${top ? top.label : '-'}`)}`);
   }
   lines.push(st.dim(`  see one: npx burnwhy --session <id>`));
   lines.push('');

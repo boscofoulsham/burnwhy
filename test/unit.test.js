@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { commandLabel, shellReadPath, mcpServerOf, shortPath, TEST_RUNNER } from '../src/session.js';
+import { commandLabel, shellReadPath, mcpServerOf, shortPath, TEST_RUNNER, clean, newSession, makeItem } from '../src/session.js';
 import { calibrate, roundCauses } from '../src/attribute.js';
 import { findRate, ratesFor, normaliseModel, loadPrices } from '../src/prices.js';
 import { sparkline } from '../src/render.js';
@@ -115,4 +115,12 @@ test('fmtTokens is short and stable', () => {
   assert.equal(fmtTokens(420000), '420k');
   assert.equal(fmtTokens(1395516), '1.4M');
   assert.equal(fmtTokens(12345678), '12.3M');
+  assert.equal(fmtTokens(2511300000), '2.51B');
+});
+
+test('text from transcripts cannot inject terminal escapes', () => {
+  assert.equal(clean('a\x1b[2Jb\nc'), 'a [2Jb c');
+  const s = newSession('claude', 'x');
+  makeItem(s, { cat: 'read', group: 'evil\x1b]0;pwned\x07.ts', label: 'Read evil\x1b[31m.ts', chars: 1 });
+  assert.doesNotMatch(s.items[0].label + s.items[0].group, /[\x00-\x1f]/);
 });

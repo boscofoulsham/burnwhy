@@ -166,3 +166,31 @@ test('cost estimates come from the price table and add up', async () => {
   assert.deepEqual(cx.pricing.unpricedModels, ['gpt-5-codex']);
   assert.equal(cx.totals.cost, 0);
 });
+
+test('CRLF line endings and blank lines parse the same as LF', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'bw-crlf-'));
+  const p = join(dir, `${EXP.old.id}.jsonl`);
+  writeFileSync(p, readFileSync(OLD, 'utf8').split('\n').join('\r\n\r\n'));
+  const a = attribute(await parseClaudeSession(OLD));
+  const b = attribute(await parseClaudeSession(p));
+  assert.equal(b.totals.all, a.totals.all);
+  assert.equal(b.session.badLines, 0);
+  assert.deepEqual(b.causes.map((c) => [c.key, c.tokens]), a.causes.map((c) => [c.key, c.tokens]));
+});
+
+test('garbage and empty files do not crash', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'bw-junk-'));
+  const junk = join(dir, 'junk.jsonl');
+  writeFileSync(junk, 'not json\n[1,2]\n{"type":"assistant","message":null}\n{"type":"assistant","message":{"id":"m1","usage":"x","content":"hi"}}\n');
+  const L = attribute(await parseClaudeSession(junk));
+  assert.equal(L.totals.all, 0);
+  assert.equal(L.session.badLines, 2);
+  const empty = join(dir, 'empty.jsonl');
+  writeFileSync(empty, '');
+  assert.equal(attribute(await parseClaudeSession(empty)).totals.all, 0);
+  assert.equal(attribute(await parseCodexSession(empty)).totals.all, 0);
+});

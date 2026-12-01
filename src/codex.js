@@ -25,7 +25,7 @@ import { readdirSync, statSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { readJsonl, readFirstObject } from './jsonl.js';
-import { newSession, touchTime, pushItem, makeItem, nn, shortPath, commandLabel, shellReadPath, mcpServerOf } from './session.js';
+import { newSession, touchTime, pushItem, makeItem, nn, shortPath, commandLabel, shellReadPath, mcpServerOf, clean } from './session.js';
 
 export function codexHome(env = process.env) {
   return env.CODEX_HOME || join(env.HOME || env.USERPROFILE || homedir(), '.codex');
@@ -131,8 +131,9 @@ export async function parseCodexSession(path, opts = {}) {
       seen.add(id);
     }
     const c = usageToCall(u);
-    s.calls.push({ ts, model: m || model || 'unknown', ...c, id: id || null, shape: 'codex' });
-    s.models.add(m || model || 'unknown');
+    const mm = clean(m || model || 'unknown');
+    s.calls.push({ ts, model: mm, ...c, id: id || null, shape: 'codex' });
+    s.models.add(mm);
     const ev = { t: 'call', c: s.calls.length - 1 };
     // The usage event is written after the response's own output items; the call's input is
     // everything before those, so insert the call where the output began.

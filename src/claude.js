@@ -44,7 +44,7 @@ import { homedir } from 'node:os';
 import { readJsonl } from './jsonl.js';
 import {
   newSession, touchTime, pushItem, makeItem, pushCall, nn, shortPath,
-  commandLabel, shellReadPath, mcpServerOf,
+  commandLabel, shellReadPath, mcpServerOf, clean,
 } from './session.js';
 
 export function claudeConfigDir(env = process.env) {
@@ -462,7 +462,7 @@ export async function parseClaudeSession(path, opts = {}) {
   for (const sub of s.subagents) {
     const l = links.get(String(sub.agentId));
     const aid = String(sub.agentId);
-    sub.description = l ? l.description : sub.description || `subagent ${aid.length > 20 ? aid.slice(0, 8) : aid}`;
+    sub.description = clean(l ? l.description : sub.description || `subagent ${aid.length > 20 ? aid.slice(0, 8) : aid}`);
     if (!sub.cwd) sub.cwd = s.cwd;
   }
   return s;

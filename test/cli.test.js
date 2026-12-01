@@ -166,6 +166,14 @@ test('bad input exits 2 with a reason', () => {
   assert.equal(run(['--session', 'a', '--days', '2']).code, 2);
 });
 
+test('a session with no usage yet says so, exit 0', () => {
+  const p = join(HOME, 'fresh.jsonl');
+  writeFileSync(p, JSON.stringify({ type: 'user', sessionId: 'fresh', cwd: PROJECT, timestamp: '2026-11-30T10:00:00Z', message: { role: 'user', content: 'hi' } }) + '\n');
+  const r = run(['--session', p]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /no recorded model usage yet/);
+});
+
 test('--help and --version', () => {
   const h = run(['--help']);
   assert.equal(h.code, 0);

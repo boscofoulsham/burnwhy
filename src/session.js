@@ -42,15 +42,20 @@ export function touchTime(s, ts) {
 }
 
 /** Adds an item to the session (not to the timeline). Returns its index. */
+/** Strips control characters (terminal escapes, newlines) from text that ends up on screen. */
+export function clean(v) {
+  return String(v ?? '').replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
+}
+
 export function makeItem(s, item) {
   s.items.push({
     cat: item.cat,
-    group: item.group ?? '',
-    label: item.label ?? item.group ?? '',
+    group: clean(item.group ?? ''),
+    label: clean(item.label ?? item.group ?? ''),
     chars: Math.max(0, item.chars | 0),
     ts: item.ts ?? null,
     tool: item.tool ?? null,
-    path: item.path ?? null,
+    path: item.path == null ? null : clean(item.path),
     command: item.command ?? null,
     server: item.server ?? null,
     deferred: item.deferred ?? false,
@@ -67,7 +72,7 @@ export function pushItem(s, item) {
 export function pushCall(s, call) {
   s.calls.push({
     ts: call.ts ?? null,
-    model: call.model ?? 'unknown',
+    model: call.model ? clean(call.model) : 'unknown',
     fresh: nn(call.fresh),
     write5m: nn(call.write5m),
     write1h: nn(call.write1h),
@@ -76,7 +81,7 @@ export function pushCall(s, call) {
     id: call.id ?? null,
     shape: null,
   });
-  if (call.model) s.models.add(call.model);
+  if (call.model) s.models.add(clean(call.model));
   const c = s.calls.length - 1;
   s.timeline.push({ t: 'call', c });
   return c;
