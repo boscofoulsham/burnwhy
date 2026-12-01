@@ -2,23 +2,23 @@ burnwhy  Codex session 019ad5e2  shop-api  YYYY-MM-DD hh:mm (1m)
 gpt-5-codex · 7 requests
 
 162k tokens: 122k cache read · 0 cache write · 38.7k uncached input · 1.6k output
-by kind: Shell output 43% · File reads 27% · System prompt 15% · Fixed context not in the transcript 13% · Model output (billed as output) 1.0% · Tool call inputs kept in context 0.3%
+by kind: Shell output 43% · File reads 27% · System prompt 15% · Fixed context not in the transcript 13% · Model output (billed as output) 1.0% · Tool call inputs kept in context 0.2%
 
 Where the tokens went   (top 5 of 10 causes)
      cause                                               tokens  share   uncached
-   1 Shell: cargo test (2x)                               69.9k    43%        20k
+   1 Shell: cargo test (2x)                                 70k    43%        20k
    2 Read src/invoice.rs (3x)                               44k    27%        12k
    3 System prompt                                        24.5k    15%       3.5k
    4 Tool definitions + context not in the rollout (in…     21k    13%         3k
    5 Model output (replies, thinking, tool calls)          1.6k   1.0%       1.6k
-     everything else (5 causes)                             882   0.5%        205
+     everything else (5 causes)                             764   0.5%        180
      uncached = cache writes + uncached input + output: the tokens billed at full price or more
 
 Tokens per request   (7 requests, peak 38.9k)
   ▂▄▅▆▆▆█
 
 What to change   (largest first)
-   1. `cargo test` returned ~10k per call (2 times), and it stayed in context for up to 6 requests: 69.9k
+   1. `cargo test` returned ~10k per call (2 times), and it stayed in context for up to 6 requests: 70k
       fix: Have tests print failures only: `cargo test 2>&1 | tail -50`, or a quiet reporter (e.g. --silent, -q, --reporter=dot). Put that exact command in AGENTS.md so the agent uses it.
    2. src/invoice.rs was read 3 times (~12k of file content), costing 44k
       fix: It did not change in between, so the earlier copies were still in context. Tell the agent it already has the file, or read only the lines needed (Read takes offset and limit).

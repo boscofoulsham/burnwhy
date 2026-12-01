@@ -1,9 +1,9 @@
 // End-to-end: run the real CLI (node bin/burnwhy.js) against a temporary HOME that holds the
 // fixture sessions in the same folders Claude Code and Codex use.
-import { test, before } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, existsSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, existsSync, realpathSync, rmSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +14,12 @@ const FIX = join(ROOT, 'test', 'fixtures');
 const EXP = JSON.parse(readFileSync(join(FIX, 'expected.json'), 'utf8'));
 const SNAP = join(ROOT, 'test', 'snapshots');
 
-let HOME, PROJECT, EMPTY;
+let BASE, HOME, PROJECT, EMPTY;
+// Snapshots are taken on the fixture files as shipped (paths under /home/dev/shop-api), not on
+// the copies rewritten to point at the temp project: the temp path's length would otherwise
+// change the content sizes, and with them the numbers, from one machine to the next.
+const RAW_CLAUDE = join(ROOT, 'examples', 'claude', 'projects', '-home-dev-shop-api', `${EXP.claude.id}.jsonl`);
+const RAW_CODEX = join(FIX, 'codex', 'sessions', '2026', '11', '30', `rollout-2026-11-30T15-10-02-${EXP.codex.id}.jsonl`);
 
 function copyTree(src, dst, transform) {
   for (const e of readdirSync(src, { withFileTypes: true })) {
@@ -29,10 +34,10 @@ function copyTree(src, dst, transform) {
 
 before(() => {
   // realpath: on macOS the temp dir is a symlink (/var -> /private/var) and the CLI sees the real path
-  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'burnwhy-e2e-')));
-  HOME = join(base, 'home');
-  PROJECT = join(base, 'work', 'shop-api');
-  EMPTY = join(base, 'work', 'empty-project');
+  BASE = realpathSync.native(mkdtempSync(join(tmpdir(), 'burnwhy-e2e-')));
+  HOME = join(BASE, 'home');
+  PROJECT = join(BASE, 'work', 'shop-api');
+  EMPTY = join(BASE, 'work', 'empty-project');
   mkdirSync(PROJECT, { recursive: true });
   mkdirSync(EMPTY, { recursive: true });
   // point the fixture sessions at our temp project (JSON-escaped, so Windows paths work)
@@ -44,6 +49,10 @@ before(() => {
   copyTree(join(FIX, 'claude-old', 'projects', '-home-dev-shop-api'), claudeProj, rewrite);
   mkdirSync(join(HOME, '.codex'), { recursive: true });
   copyTree(join(FIX, 'codex'), join(HOME, '.codex'), rewrite);
+});
+
+after(() => {
+  if (BASE) rmSync(BASE, { recursive: true, force: true });
 });
 
 function run(args, { cwd = PROJECT, env = {} } = {}) {
@@ -77,7 +86,9 @@ test('npx burnwhy: newest session for this folder, full report matches the snaps
   assert.match(r.out, /prompt cache expired 1 time/);
   assert.match(r.out, /playwright/);
   assert.doesNotMatch(r.out, /\x1b\[/, 'NO_COLOR is honoured');
-  snapshot('claude-session.txt', r.out);
+  const raw = run(['--session', RAW_CLAUDE]);
+  assert.equal(raw.code, 0, raw.err);
+  snapshot('claude-session.txt', raw.out);
 });
 
 test('default run picks the newest session in the current project (walks up from a subfolder)', () => {
@@ -131,7 +142,9 @@ test('Codex session by id prefix', () => {
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /Codex session 019ad5e2/);
   assert.match(r.out, /cargo test/);
-  snapshot('codex-session.txt', r.out);
+  const raw = run(['--session', RAW_CODEX]);
+  assert.equal(raw.code, 0, raw.err);
+  snapshot('codex-session.txt', raw.out);
 });
 
 test('--days 7 aggregates every session and counts each response once', () => {

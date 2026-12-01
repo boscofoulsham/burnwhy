@@ -1,9 +1,10 @@
 // Known-answer tests against the fixture sessions (built by test/fixtures/make-fixtures.js,
 // whose usage numbers are generated from the content, so the right attribution is known).
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseClaudeSession } from '../src/claude.js';
 import { parseCodexSession } from '../src/codex.js';
@@ -15,6 +16,17 @@ const EXP = JSON.parse(readFileSync(join(FIX, 'expected.json'), 'utf8'));
 const MAIN = join(FIX, '..', '..', 'examples', 'claude', 'projects', '-home-dev-shop-api', `${EXP.claude.id}.jsonl`);
 const OLD = join(FIX, 'claude-old', 'projects', '-home-dev-shop-api', `${EXP.old.id}.jsonl`);
 const CODEX = join(FIX, 'codex', 'sessions', '2026', '11', '30', `rollout-2026-11-30T15-10-02-${EXP.codex.id}.jsonl`);
+
+// temp folders made by this file are removed when it finishes
+const made = [];
+const tempDir = (prefix) => {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  made.push(d);
+  return d;
+};
+after(() => {
+  for (const d of made) rmSync(d, { recursive: true, force: true });
+});
 
 const near = (a, b, rel = 0.005) => Math.abs(a - b) <= Math.max(1, Math.abs(b) * rel);
 const cause = (L, key) => L.causes.find((c) => c.key === key);
@@ -123,9 +135,8 @@ test('Codex: token_count re-emissions are skipped and cached input is a cache re
 });
 
 test('Codex: newer token_usage_record lines take over from token_count', async () => {
-  const { writeFileSync, mkdtempSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const dir = mkdtempSync(join(tmpdir(), 'bw-'));
+  const { writeFileSync } = await import('node:fs');
+  const dir = tempDir('bw-');
   const p = join(dir, 'rollout-x.jsonl');
   const u = (i, c, o) => ({ input_tokens: i, cached_input_tokens: c, output_tokens: o, reasoning_output_tokens: 0, total_tokens: i + o });
   const lines = [
@@ -172,9 +183,8 @@ test('cost estimates come from the price table and add up', async () => {
 });
 
 test('CRLF line endings and blank lines parse the same as LF', async () => {
-  const { writeFileSync, mkdtempSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const dir = mkdtempSync(join(tmpdir(), 'bw-crlf-'));
+  const { writeFileSync } = await import('node:fs');
+  const dir = tempDir('bw-crlf-');
   const p = join(dir, `${EXP.old.id}.jsonl`);
   writeFileSync(p, readFileSync(OLD, 'utf8').split('\n').join('\r\n\r\n'));
   const a = attribute(await parseClaudeSession(OLD));
@@ -185,9 +195,8 @@ test('CRLF line endings and blank lines parse the same as LF', async () => {
 });
 
 test('garbage and empty files do not crash', async () => {
-  const { writeFileSync, mkdtempSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const dir = mkdtempSync(join(tmpdir(), 'bw-junk-'));
+  const { writeFileSync } = await import('node:fs');
+  const dir = tempDir('bw-junk-');
   const junk = join(dir, 'junk.jsonl');
   writeFileSync(junk, 'not json\n[1,2]\n{"type":"assistant","message":null}\n{"type":"assistant","message":{"id":"m1","usage":"x","content":"hi"}}\n');
   const L = attribute(await parseClaudeSession(junk));

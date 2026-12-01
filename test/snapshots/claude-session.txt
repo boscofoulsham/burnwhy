@@ -2,16 +2,16 @@ burnwhy  Claude Code session 4f1c2d9e  shop-api  YYYY-MM-DD hh:mm (17m)
 claude-sonnet-4-5-20250929 · 16 requests · 1 subagent · 1 compaction
 
 1.4M tokens: 1.22M cache read · 167k cache write · 183 uncached input · 9.7k output
-by kind: Subagents 46% · Shell output 14% · File reads 13% · MCP tool definitions 9.0% · Built-in tool definitions 6.4% · System prompt 3.4%
+by kind: Subagents 46% · Shell output 14% · File reads 13% · MCP tool definitions 9.1% · Built-in tool definitions 6.4% · System prompt 3.4%
 
 Where the tokens went   (top 5 of 25 causes)
      cause                                               tokens  share   uncached
    1 Subagent: Find callers of getOrder (45 requests)      637k    46%        29k
    2 Shell: npm test (4x)                                  195k    14%        45k
    3 Read src/routes/orders.ts (4x)                        186k    13%        42k
-   4 MCP tool definitions: playwright                      122k   8.7%      15.2k
+   4 MCP tool definitions: playwright                      122k   8.7%      15.3k
    5 Built-in tool definitions                            89.8k   6.4%      11.2k
-     everything else (20 causes)                           166k    12%      34.2k
+     everything else (20 causes)                           166k    12%      34.1k
      uncached = cache writes + uncached input + output: the tokens billed at full price or more
 
 Tokens per request   (16 requests, peak 73.9k)
@@ -20,15 +20,15 @@ Tokens per request   (16 requests, peak 73.9k)
 
 What to change   (largest first)
    1. Subagent "Find callers of getOrder" made 45 requests and used 637k (46% of the session)
-      its biggest cause: Search results: Grep (75.5k)
+      its biggest cause: Search results: Grep (75.9k)
       fix: Give it a narrower task and a stopping point. For a reusable agent, set model: (a cheaper one such as haiku) and maxTurns: in its .claude/agents/*.md frontmatter.
    2. Every request starts with ~21.1k of fixed context (system prompt, tools, instructions): 338k over 16 requests
       MCP tool definitions: playwright: ~7.6k per request, 122k in total
       Built-in tool definitions: ~5.6k per request, 89.8k in total
       System prompt: ~3k per request, 48k in total
       CLAUDE.md and other instruction files: ~2.3k per request, 36.4k in total
-      Fixed context not visible in the transcript: ~1.5k per request, 24.2k in total
-      Skills listing: ~715 per request, 11.4k in total
+      Fixed context not visible in the transcript: ~1.5k per request, 24k in total
+      Skills listing: ~716 per request, 11.4k in total
       fix: 1 MCP server (playwright) put ~7.6k of tool definitions into every request and was never called. Toggle it off for this project in /mcp. Your instruction files add ~2.3k to every request. Move sections that only matter for some files into .claude/rules/ with a paths: frontmatter, so they load only when those files are touched.
    3. `npm test` returned ~7.5k per call (4 times), and it stayed in context for up to 12 requests: 195k
       fix: Have tests print failures only: `npm test 2>&1 | tail -50`, or a quiet reporter (e.g. --silent, -q, --reporter=dot). Put that exact command in CLAUDE.md so the agent uses it. It sits right at the 30,000-character Bash output cap, so the real output was probably longer and cut off. BASH_MAX_OUTPUT_LENGTH sets that cap for every command.

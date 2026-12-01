@@ -1,6 +1,7 @@
 // Shared helpers for the independent review's adversarial tests.
 // Builds transcripts in the shape Claude Code / Codex write them, in a throwaway HOME.
-import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, createWriteStream } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, createWriteStream, rmSync } from 'node:fs';
+import { after } from 'node:test';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -9,8 +10,17 @@ import { fileURLToPath } from 'node:url';
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const BIN = join(ROOT, 'bin', 'burnwhy.js');
 
+// Every folder made with tmp() is removed when the test file that made it finishes (each test
+// file runs in its own process, so this hook belongs to that file). The scale tests write
+// hundreds of MB; leaving them behind filled the disk on repeated runs.
+const made = [];
+after(() => {
+  for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
+});
 export function tmp(prefix = 'bw-review-') {
-  return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  const d = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  made.push(d);
+  return d;
 }
 
 export function writeJsonl(path, lines, { eol = '\n', trailing = true } = {}) {
