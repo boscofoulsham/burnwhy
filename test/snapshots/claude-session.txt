@@ -1,4 +1,4 @@
-burnwhy  Claude Code session 4f1c2d9e  shop-api  2026-11-30 14:02 (17m)
+burnwhy  Claude Code session 4f1c2d9e  shop-api  YYYY-MM-DD hh:mm (17m)
 claude-sonnet-4-5-20250929 · 16 requests · 1 subagent · 1 compaction
 
 1.4M tokens: 1.22M cache read · 167k cache write · 183 uncached input · 9.7k output

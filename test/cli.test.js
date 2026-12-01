@@ -56,6 +56,8 @@ function run(args, { cwd = PROJECT, env = {} } = {}) {
 }
 
 function snapshot(name, text) {
+  // clock times are shown in local time; keep the snapshot independent of the runner's time zone
+  text = text.replace(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}/g, 'YYYY-MM-DD hh:mm');
   const p = join(SNAP, name);
   if (process.env.UPDATE_SNAPSHOTS || !existsSync(p)) {
     mkdirSync(SNAP, { recursive: true });
