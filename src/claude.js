@@ -28,6 +28,10 @@
 //     deduplicated {type:"api-request-shape", shapeHash, shape:{system:[{type,text}], tools:[...]}}
 //     lines referenced by per-call {type:"api-request", shapeHash, ...} lines. Shape confirmed against
 //     v2.1.316 by https://github.com/delexw/claude-code-trace (src-tauri/src/parser/entry.rs, issue #360).
+//     Also checked in the shipped Claude Code 2.1.333 bundle: the writer emits
+//     {type:"api-request-shape", sessionId, agentId?, shapeHash, timestamp, version, shape} with
+//     shape = {system, tools} minus cache_control, skips the shape when system+tools exceed a size
+//     cap ("shape_too_large"), and writes compact_boundary with compactMetadata {trigger, preTokens}.
 //     Older builds (2.1.266+) write an attachment {type:"prompt_snapshot", systemPrompt:[...], tools:[...]}
 //     and injected context as attachments with rendered:[{content}]:
 //     https://github.com/flolefebvre/claude-convo-analyzer/issues/213
