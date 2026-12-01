@@ -10,6 +10,7 @@
     "bin",
     "src",
     "prices.json",
+    "examples",
     "README.md",
     "LICENSE"
   ],

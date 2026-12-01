@@ -342,10 +342,12 @@ function codex() {
 
 // ---------------------------------------------------------------- write
 function main() {
-  for (const d of ['claude', 'codex', 'claude-old']) rmSync(join(HERE, d), { recursive: true, force: true });
+  for (const d of ['codex', 'claude-old']) rmSync(join(HERE, d), { recursive: true, force: true });
+  rmSync(join(HERE, '..', '..', 'examples', 'claude'), { recursive: true, force: true });
   const m = mainClaude();
   const sub = subClaude();
-  const projDir = join(HERE, 'claude', 'projects', '-home-dev-shop-api');
+  // the main example ships in the npm package (npx burnwhy --demo), so it lives in examples/
+  const projDir = join(HERE, '..', '..', 'examples', 'claude', 'projects', '-home-dev-shop-api');
   // the last line is a half-written record, as when the agent is still running
   writeJsonl(join(projDir, `${MAIN_ID}.jsonl`), m.lines, { tail: '{"parentUuid":"a0000099-1111-4222-8333-6a5b0c7e3f10","isSidechain":false,"type":"user","mess' });
   writeJsonl(join(projDir, MAIN_ID, 'subagents', `agent-${SUB_AGENT}.jsonl`), sub.lines);

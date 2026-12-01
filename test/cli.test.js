@@ -40,7 +40,7 @@ before(() => {
   const rewrite = (text) => text.split('/home/dev/shop-api').join(esc);
   const claudeProj = join(HOME, '.claude', 'projects', encodeProjectDir(PROJECT));
   mkdirSync(claudeProj, { recursive: true });
-  copyTree(join(FIX, 'claude', 'projects', '-home-dev-shop-api'), claudeProj, rewrite);
+  copyTree(join(FIX, '..', '..', 'examples', 'claude', 'projects', '-home-dev-shop-api'), claudeProj, rewrite);
   copyTree(join(FIX, 'claude-old', 'projects', '-home-dev-shop-api'), claudeProj, rewrite);
   mkdirSync(join(HOME, '.codex'), { recursive: true });
   copyTree(join(FIX, 'codex'), join(HOME, '.codex'), rewrite);
@@ -175,6 +175,14 @@ test('a session with no usage yet says so, exit 0', () => {
   const r = run(['--session', p]);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /no recorded model usage yet/);
+});
+
+test('--demo runs on the example session shipped in the package, with no sessions of your own', () => {
+  const r = run(['--demo'], { cwd: EMPTY });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Claude Code session 4f1c2d9e/);
+  assert.match(r.out, /Shell: npm test \(4x\)/);
+  assert.equal(run(['--demo', '--days', '7']).code, 2);
 });
 
 test('--help and --version', () => {

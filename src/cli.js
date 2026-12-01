@@ -17,6 +17,7 @@ Usage
   npx burnwhy                    latest session in this project (Claude Code or Codex)
   npx burnwhy --session <id>     one session, by id, id prefix or path to a .jsonl file
   npx burnwhy --days 7           every session in the last 7 days, all projects
+  npx burnwhy --demo             run on the example session that ships with burnwhy
 
 Options
   --project <dir>   project to look in (default: current directory); with --days, only that project
@@ -41,6 +42,9 @@ function version() {
 }
 
 class UsageError extends Error {}
+
+// A made-up but realistic session (see test/fixtures/make-fixtures.js) shipped in the package.
+const DEMO_SESSION = join(dirname(fileURLToPath(import.meta.url)), '..', 'examples', 'claude', 'projects', '-home-dev-shop-api', '4f1c2d9e-8b7a-4c3e-9d21-6a5b0c7e3f10.jsonl');
 
 function posInt(v, name) {
   if (v === undefined) return undefined;
@@ -143,6 +147,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       args: argv,
       options: {
         session: { type: 'string', short: 's' },
+        demo: { type: 'boolean' },
         days: { type: 'string', short: 'd' },
         project: { type: 'string', short: 'p' },
         agent: { type: 'string' },
@@ -183,7 +188,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       cost: !!(a.cost || a.prices),
     };
     if (a.agent && !['claude', 'codex'].includes(a.agent)) throw new UsageError('--agent must be claude or codex');
-    if (a.session && a.days) throw new UsageError('use either --session or --days, not both');
+    if ([a.session, a.days, a.demo].filter(Boolean).length > 1) throw new UsageError('use only one of --session, --days and --demo');
     const prices = opts.cost ? loadPrices(a.prices ? resolve(cwd, a.prices) : undefined) : null;
     const color = a.color || (!a['no-color'] && !env.NO_COLOR && !a.json && !!out.isTTY);
     const st = makeStyle(color);
@@ -228,7 +233,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     }
 
     let ref;
-    if (a.session) ref = await findSessionRef(a.session, env);
+    if (a.demo) ref = { agent: 'claude', path: DEMO_SESSION };
+    else if (a.session) ref = await findSessionRef(a.session, env);
     else {
       const c = a.agent === 'codex' ? null : await claudeLatestFor(project, env);
       const x = a.agent === 'claude' ? null : await codexLatestFor(project, env);

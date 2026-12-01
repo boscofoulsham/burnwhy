@@ -12,7 +12,7 @@ import { loadPrices } from '../src/prices.js';
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
 const EXP = JSON.parse(readFileSync(join(FIX, 'expected.json'), 'utf8'));
-const MAIN = join(FIX, 'claude', 'projects', '-home-dev-shop-api', `${EXP.claude.id}.jsonl`);
+const MAIN = join(FIX, '..', '..', 'examples', 'claude', 'projects', '-home-dev-shop-api', `${EXP.claude.id}.jsonl`);
 const OLD = join(FIX, 'claude-old', 'projects', '-home-dev-shop-api', `${EXP.old.id}.jsonl`);
 const CODEX = join(FIX, 'codex', 'sessions', '2026', '11', '30', `rollout-2026-11-30T15-10-02-${EXP.codex.id}.jsonl`);
 

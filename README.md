@@ -3,8 +3,15 @@
 Tells you why your coding agent used so many tokens: every token in a Claude Code (or Codex) session is traced to a cause, and you get a fix for each big one.
 
 ```bash
-npx burnwhy
+npx burnwhy          # newest session in this project
+npx burnwhy --demo   # try it on the example session that ships with it
 ```
+
+What you get that usage meters, and codeburn, don't give you:
+
+- **An exact ledger by file and by command.** Every token the API reported, for every request, is assigned to one cause, such as `npm test` or `Read src/routes/orders.ts`. The causes add up to the reported total exactly. Anything that stays in context is charged again on each later request, and burnwhy counts that too.
+- **Measured system prompt and tool definitions.** Claude Code 2.1.300+ records each request's system prompt and tools in the transcript, and burnwhy measures them from there, per MCP server. It can tell tools sent in full apart from tools deferred by tool search.
+- **It says when it can't tell.** When the transcript can't explain part of a request (a PDF, say), those tokens get their own cause and a low-confidence note instead of being blamed on whatever was visible.
 
 ## The problem
 
@@ -14,7 +21,7 @@ Usage meters ([ccusage](https://github.com/ryoppippi/ccusage), [claude-hud](http
 
 ## What it looks like
 
-This is real output, from the example session in `test/fixtures` (`CLAUDE_CONFIG_DIR=test/fixtures/claude npx burnwhy --session 4f1c2d9e --fixes 4`):
+This is real output from `npx burnwhy --demo --fixes 4`, run on the made-up example session that ships with burnwhy (`examples/`):
 
 <!-- demo.gif: record with vhs demo.tape -->
 
@@ -58,7 +65,7 @@ What to change   (largest first)
       … 2 more (--fixes 6)
 
 Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the transcript at 4.0 chars/token (fitted to this session) and scaled so each request adds up to its reported total.
-1 line could not be parsed and was skipped (a session still being written ends with a partial line).
+The last line could not be parsed and was skipped (a session still being written ends with a partial line).
 ```
 
 The two fixes cut off at the bottom are the cache expiry after a 9-minute pause (64k tokens written to cache again) and the compaction.
@@ -74,15 +81,15 @@ npx burnwhy --session 4f1c2d9e  # one session (id, id prefix, or path to the .js
 npx burnwhy --days 7            # every session in the last week, all projects
 ```
 
-Other options: `--json` for scripts, `--cost` for dollar estimates, `--top 10`, `--fixes 10`, `--big 2000` (flag smaller outputs), `--agent codex`, `--project <dir>`. `npx burnwhy --help` lists them all.
+Other options: `--demo` to try it without sessions of your own, `--json` for scripts, `--cost` for dollar estimates, `--top 10`, `--fixes 10`, `--big 2000` (flag smaller outputs), `--agent codex`, `--project <dir>`. `npx burnwhy --help` lists them all.
 
-Nothing is sent anywhere. burnwhy only reads files under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR`) and `~/.codex/sessions` (or `$CODEX_HOME`), and never writes to them.
+Nothing is sent anywhere. burnwhy only reads files under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR`) and `~/.codex/sessions` and `~/.codex/archived_sessions` (or `$CODEX_HOME`), and it never writes to them.
 
 ## How it works
 
-1. **Read the transcript.** Claude Code writes every message, tool call and tool result to `~/.claude/projects/<project>/<session>.jsonl`, with subagents in `<session>/subagents/` ([docs](https://code.claude.com/docs/en/claude-directory)). Each response line carries the usage the API reported: uncached input, cache writes, cache reads and output. Since v2.1.300 the transcript also records each request's system prompt and tool definitions, so burnwhy can measure those too, per MCP server.
+1. **Read the transcript.** Claude Code writes every message, tool call and tool result to `~/.claude/projects/<project>/<session>.jsonl`, with subagents in `<session>/subagents/` ([docs](https://code.claude.com/docs/en/claude-directory)). Each response line carries the usage the API reported: uncached input, cache writes, cache reads and output, plus any `/advisor` sub-requests, which the API lists separately and are counted too. Each response is counted once, even when it appears in more than one file. Since v2.1.300 the transcript also records each request's system prompt and tool definitions, so burnwhy can measure those too, per MCP server.
 2. **Replay the context.** For each request it works out what was in the context window at that moment: the system prompt and tools, then everything since the last compaction.
-3. **Share out the reported tokens.** Each piece of content gets a share of that request's reported input, in proportion to its size. The characters-per-token rate and any hidden fixed part are fitted to the session's own numbers, so the shares add up to what the API reported, exactly.
+3. **Share out the reported tokens.** Each piece of content gets a share of that request's reported input, in proportion to its size. The characters-per-token rate and any hidden fixed part are fitted to the session's own numbers, so the shares add up to what the API reported, exactly. If a request reports much more input than its visible content explains (more than 1.5x), the excess goes to a separate "transcript does not show" cause and the report flags it, instead of inflating the visible causes.
 4. **Split by cache.** A prompt cache always matches from the start, so the oldest content is what was read from cache, and the newest is what was written or sent uncached. That's how every cause gets its own cache-read / cache-write / uncached split.
 5. **Look for patterns.** Outputs over 5k tokens, the same file read 3+ times, cache expiry after a pause (the cache lasts 5 minutes by default, per [Anthropic's caching docs](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)), cache resets from a model switch, heavy subagents, unused MCP servers, long instruction files, long contexts.
 
@@ -94,12 +101,12 @@ The main thing this shows is carry cost. Anything that enters the context gets p
 
 [codeburn](https://github.com/getagentseal/codeburn) overlaps more. `codeburn optimize` flags re-read files, unused MCP servers, long CLAUDE.md files and uncapped Bash output across 30 days and can apply fixes. `codeburn context` shows what filled the context window, and `codeburn sessions --id <id> --why` explains one session's cost. It also covers 42 tools, quotas and a desktop app. If you already use it, a lot of this will be familiar. What burnwhy does differently:
 
-- **A complete ledger, in tokens.** Every reported token of every request goes to exactly one cause, and the causes add up to the API's totals exactly (there's a test for this). codeburn's `--why` reports findings above fixed thresholds (tool results over 10k tokens, starting context over 40k) and prices them in dollars.
+- **A complete ledger, in tokens.** Every reported token of every request goes to exactly one cause, and the causes add up to the API's totals exactly (there's a test for this). codeburn's `--why` breaks a session's spend down by prompt and step, but it flags content only above fixed thresholds (tool results over 10k tokens, starting context over 40k) and prices it in dollars.
 - **Calibrated to your session.** Content sizes are converted at a rate fitted to the session's own reported numbers. codeburn uses characters ÷ 4.
 - **Measured, not modelled, tool definitions.** burnwhy reads the system prompt and tool definitions Claude Code 2.1.300+ records in the transcript (`api-request-shape` lines), so each MCP server's definitions are measured, and tools deferred by tool search are told apart from tools sent in full. codeburn's optimize docs describe MCP schema costs as estimated from a per-tool size.
 - **Small and offline.** No dependencies, Node 18+, no network at all. codeburn needs Node 22.15+, has 10 runtime dependencies and refreshes prices from LiteLLM daily.
 
-burnwhy does one thing: explain a session (or a week) and say what to change. It doesn't track spend over time, watch quotas, or edit your config.
+burnwhy does one thing: explain a session (or a week) and say what to change. It doesn't track spend over time, watch quotas, or edit your config. If you use codeburn every day, treat burnwhy as a deeper one-off check on a session that surprised you.
 
 ## Dollars
 
@@ -107,12 +114,20 @@ Tokens are always shown. Dollars appear only with `--cost` (or `--prices <file>`
 
 ## Limits
 
-- **The split is an estimate.** Totals are exact (they're what the API reported). Which content they belong to is inferred from content size. Images count as ~1,600 tokens each. Thinking blocks are counted as staying in context, which isn't true for every model. Server-side expansions the transcript doesn't show (tool definitions loaded through tool search, for example) are spread over the visible content by the scaling step.
-- **No transcript format is documented.** Anthropic and OpenAI don't publish a schema for these files. The Claude Code fields used are cited in `src/claude.js`: the official directory docs, the changelog, third-party write-ups, and the strings in the shipped Claude Code 2.1.333 bundle. Codex support is best effort, based on the `openai/codex` Rust source (`codex-rs/protocol`), and Codex rollouts don't record tool definitions, so those are inferred.
-- **Older Claude Code versions.** Before v2.1.300 the system prompt and tool definitions aren't in the transcript, so they show up as one inferred line. Claude Code also skips recording them when they're over a size cap. Before v2.1.307, subagent output tokens were recorded as placeholders, so subagent output is undercounted in older sessions.
-- **Tested on fixtures, not a corpus.** The tests use hand-built sessions in the documented shape with known answers. It hasn't been run against a large set of real sessions yet. If a number looks wrong, please open an issue with the `--json` output (it contains no prompt or file content).
-- **Windows.** Claude Code's project folder naming on Windows isn't documented. If the folder name doesn't match, burnwhy falls back to the `cwd` recorded inside recent transcripts, or use `--session`.
+- **The split is an estimate.** Totals are exact (they're what the API reported). Which content they belong to is inferred from content size.
+  - Images and document blocks (PDFs) count as ~1,600 tokens each. A many-page PDF costs far more, and the excess shows up as "content the transcript does not show".
+  - Thinking blocks are counted as staying in context, which isn't true for every model.
+  - When visible content explains a request only loosely (within 1.5x), the difference is spread over the visible content.
+- **Inferred system prompt.** Before Claude Code v2.1.300 the system prompt and tool definitions aren't in the transcript, so they show up as one inferred line. Claude Code also skips recording them when they're over a size cap. Anything beyond 50k tokens per request (20k when the transcript does record them) is reported as hidden content rather than system prompt. A PDF attached in the very first message can still be partly mistaken for system prompt; the low-confidence note says so.
+- **No transcript format is documented.** Anthropic and OpenAI don't publish a schema for these files. The Claude Code fields used are cited in `src/claude.js`: the official directory docs, the changelog, third-party write-ups, and the strings in the shipped Claude Code 2.1.333 bundle. Codex support is best effort, based on the `openai/codex` Rust source (`codex-rs/protocol`). Codex rollouts don't record tool definitions, so those are inferred.
+- **Older layouts are partly assumed.** Subagent files at the top level of a project folder (`agent-*.jsonl`, an older layout) are matched to their session by `sessionId`. That layout is assumed from third-party reports, not documented. Before v2.1.307, subagent output tokens were recorded as placeholders, so subagent output is undercounted in older sessions.
+- **Advisor requests** (`/advisor`) are counted and priced at the advisor model's rates. What the advisor read isn't in the transcript, so they appear as one cause.
+- **Tested on fixtures, not a corpus.** The tests use hand-built sessions in the documented shape, with known answers, plus an independent review's adversarial tests. burnwhy hasn't been run against a large set of real sessions yet. If a number looks wrong, please open an issue with the `--json` output. It contains no file contents or full prompts, but it does include paths, command names, model names and subagent task descriptions, so check it before posting.
+- **Windows.** Claude Code's project folder naming on Windows isn't documented. If the folder name doesn't match, burnwhy falls back to the `cwd` recorded inside recent transcripts, or you can use `--session`. Windows paths are shown relative to the project on any OS.
+- **Folders whose names encode alike** (`my-app`, `my_app`) share one folder under `~/.claude/projects`. burnwhy picks by the `cwd` recorded in each transcript.
 - **`--days` counts whole sessions** whose file changed in the window, including requests made before it.
+- **Damaged lines.** A line that can't be parsed is skipped and counted in the footer. If a crash left a cut-off line with a complete entry glued after it, the complete entry is recovered.
+- **Prices.** `prices.json` has Anthropic list prices only. The Fable and Mythos models are left out because their model ids aren't confirmed, so they show as unpriced.
 - **Only Claude Code and Codex.** No Cursor, Gemini CLI or opencode yet.
 
 ## Licence
