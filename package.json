@@ -1,0 +1,42 @@
+{
+  "name": "burnwhy",
+  "version": "0.1.0",
+  "description": "Explains why your coding agent burned so much of your quota: attributes every token in a Claude Code or Codex session to a cause and suggests specific fixes.",
+  "type": "module",
+  "bin": {
+    "burnwhy": "bin/burnwhy.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "prices.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/run.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/boscofoulsham/burnwhy.git"
+  },
+  "homepage": "https://github.com/boscofoulsham/burnwhy#readme",
+  "bugs": "https://github.com/boscofoulsham/burnwhy/issues",
+  "keywords": [
+    "claude-code",
+    "codex",
+    "tokens",
+    "usage",
+    "quota",
+    "context-window",
+    "prompt-caching",
+    "mcp",
+    "coding-agent",
+    "cli"
+  ],
+  "author": "Bosco Foulsham",
+  "license": "MIT"
+}
