@@ -1,0 +1,241 @@
+// Text and JSON output.
+import { basename } from 'node:path';
+import { catName } from './attribute.js';
+import { fmtTokens, fmtDuration, pct, plural, findMisses } from './patterns.js';
+
+const SPARK = '▁▂▃▄▅▆▇█';
+
+export function makeStyle(color) {
+  const w = (code) => (s) => (color ? `\x1b[${code}m${s}\x1b[0m` : String(s));
+  return { bold: w('1'), dim: w('2'), red: w('31'), yellow: w('33'), cyan: w('36') };
+}
+
+export function sparkline(values, width = 60) {
+  if (!values.length) return { line: '', buckets: [] };
+  const buckets = [];
+  const n = values.length;
+  const w = Math.min(width, n);
+  for (let b = 0; b < w; b++) {
+    const from = Math.floor((b * n) / w), to = Math.max(from + 1, Math.floor(((b + 1) * n) / w));
+    let m = 0;
+    for (let i = from; i < to; i++) m = Math.max(m, values[i]);
+    buckets.push({ from, to, v: m });
+  }
+  const max = Math.max(...buckets.map((x) => x.v)) || 1;
+  const line = buckets.map((x) => SPARK[Math.min(7, Math.floor((x.v / max) * 7.999))]).join('');
+  return { line, buckets };
+}
+
+function fmtTime(ms) {
+  if (!ms) return '?';
+  const d = new Date(ms);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function fmtUsd(x) {
+  if (!Number.isFinite(x)) return '-';
+  return x >= 100 ? `$${x.toFixed(0)}` : x >= 1 ? `$${x.toFixed(2)}` : `$${x.toFixed(3)}`;
+}
+
+function pad(s, n, right = false) {
+  s = String(s);
+  const len = [...s].length;
+  if (len > n) return [...s].slice(0, n - 1).join('') + '…';
+  return right ? ' '.repeat(n - len) + s : s + ' '.repeat(n - len);
+}
+
+function agentName(a) {
+  return a === 'codex' ? 'Codex' : 'Claude Code';
+}
+
+function causeLabel(c) {
+  if (c.cat === 'read' || c.cat === 'shell' || c.cat === 'mcp_out' || c.cat === 'subagent' || c.cat === 'mcp_tools' || c.cat === 'search' || c.cat === 'web' || c.cat === 'other_tool' || c.cat === 'tool_input') {
+    const times = c.cat === 'subagent' ? `${plural(c.count, 'request')}` : c.cat === 'mcp_tools' || c.cat === 'tool_input' ? null : c.count > 1 ? `${c.count}x` : null;
+    return times ? `${c.label} (${times})` : c.label;
+  }
+  return c.label;
+}
+
+function causeTable(lines, causes, total, opts, st) {
+  const legend = 'uncached = cache writes + uncached input + output: the tokens billed at full price or more';
+  const top = causes.filter((c) => c.tokens > 0).slice(0, opts.top);
+  const rest = causes.filter((c) => c.tokens > 0).slice(opts.top);
+  const showCost = opts.cost;
+  lines.push(st.bold(`Where the tokens went`) + st.dim(`   (top ${top.length} of ${causes.filter((c) => c.tokens > 0).length} causes)`));
+  lines.push(st.dim(`     ${pad('cause', 50)} ${pad('tokens', 7, true)} ${pad('share', 6, true)} ${pad('uncached', 10, true)}${showCost ? ' ' + pad('est. $', 8, true) : ''}`));
+  top.forEach((c, i) => {
+    const nc = c.write + c.fresh + c.output;
+    lines.push(`  ${pad(i + 1, 2, true)} ${pad(causeLabel(c), 50)} ${pad(fmtTokens(c.tokens), 7, true)} ${pad(pct(c.tokens, total), 6, true)} ${pad(fmtTokens(nc), 10, true)}${showCost ? ' ' + pad(fmtUsd(c.cost), 8, true) : ''}`);
+  });
+  if (rest.length) {
+    const t = rest.reduce((a, c) => a + c.tokens, 0);
+    const nc = rest.reduce((a, c) => a + c.write + c.fresh + c.output, 0);
+    const cost = rest.reduce((a, c) => a + c.cost, 0);
+    lines.push(st.dim(`     ${pad(`everything else (${plural(rest.length, 'cause')})`, 50)} ${pad(fmtTokens(t), 7, true)} ${pad(pct(t, total), 6, true)} ${pad(fmtTokens(nc), 10, true)}${showCost ? ' ' + pad(fmtUsd(cost), 8, true) : ''}`));
+  }
+  lines.push(st.dim(`     ${legend}`));
+}
+
+function categoryLine(causes, total) {
+  const byCat = new Map();
+  for (const c of causes) byCat.set(c.cat, (byCat.get(c.cat) || 0) + c.tokens);
+  const arr = [...byCat.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 6);
+  return arr.map(([k, v]) => `${catName(k)} ${pct(v, total)}`).join(' · ');
+}
+
+export function renderSession(L, findings, opts, st) {
+  const s = L.session;
+  const t = L.totals;
+  const lines = [];
+  const proj = s.cwd ? basename(s.cwd) : '';
+  const dur = s.start && s.end ? fmtDuration(s.end - s.start) : '';
+  lines.push(st.bold(`burnwhy`) + `  ${agentName(s.agent)} session ${String(s.id).slice(0, 8)}${proj ? `  ${proj}` : ''}  ${fmtTime(s.start)}${dur ? ` (${dur})` : ''}`);
+  const models = [...s.models].filter((m) => m !== 'unknown');
+  const meta = [models.join(', ') || 'model unknown', plural(L.calls.length, 'request')];
+  if (L.subagents.length) meta.push(plural(L.subagents.length, 'subagent'));
+  if (s.compactions.length) meta.push(plural(s.compactions.length, 'compaction'));
+  lines.push(st.dim(meta.join(' · ')));
+  lines.push('');
+  if (!t.all) {
+    lines.push('This session has no recorded model usage yet.');
+    return lines.join('\n') + '\n';
+  }
+  lines.push(`${st.bold(fmtTokens(t.all) + ' tokens')}: ${fmtTokens(t.read)} cache read · ${fmtTokens(t.write)} cache write · ${fmtTokens(t.fresh)} uncached input · ${fmtTokens(t.output)} output`);
+  if (opts.cost) lines.push(costLine(L.pricing, t.cost, st));
+  lines.push(st.dim(`by kind: ${categoryLine(L.causes, t.all)}`));
+  lines.push('');
+  causeTable(lines, L.causes, t.all, opts, st);
+  lines.push('');
+
+  const values = L.calls.map((c) => c.T + c.output);
+  const sp = sparkline(values, 60);
+  const misses = new Set(findMisses(L.calls).map((m) => m.index));
+  const marks = sp.buckets.map((b) => {
+    for (let i = b.from; i < b.to; i++) if (misses.has(i)) return '!';
+    for (let i = Math.max(1, b.from); i < b.to; i++) if (L.calls[i].segment !== L.calls[i - 1].segment) return 'c';
+    if (b.from > 0 && L.calls[b.from].segment !== L.calls[b.from - 1].segment) return 'c';
+    return ' ';
+  }).join('');
+  lines.push(st.bold('Tokens per request') + st.dim(`   (${L.calls.length} requests, peak ${fmtTokens(Math.max(...values))}${L.calls.length > 60 ? `, ${Math.ceil(L.calls.length / 60)} per column` : ''})`));
+  lines.push(`  ${st.cyan(sp.line)}`);
+  if (marks.trim()) lines.push(`  ${st.yellow(marks)}  ${st.dim('! cache expired or invalidated   c compacted')}`);
+  lines.push('');
+
+  renderFindings(lines, findings, opts, st);
+  renderFooter(lines, L, opts, st);
+  return lines.join('\n') + '\n';
+}
+
+function renderFindings(lines, findings, opts, st) {
+  if (!findings.length) {
+    lines.push(st.bold('What to change'));
+    lines.push('  Nothing stands out: no big outputs, repeated reads, cache expiries or runaway subagents.');
+    lines.push('');
+    return;
+  }
+  lines.push(st.bold('What to change') + st.dim('   (largest first)'));
+  findings.slice(0, opts.fixes).forEach((f, i) => {
+    lines.push(`  ${pad(i + 1, 2, true)}. ${f.title}`);
+    for (const l of f.lines) lines.push(st.dim(`      ${l}`));
+    lines.push(`      ${st.yellow('fix:')} ${f.fix}`);
+  });
+  if (findings.length > opts.fixes) lines.push(st.dim(`      … ${findings.length - opts.fixes} more (--fixes ${findings.length})`));
+  lines.push('');
+}
+
+function costLine(p, cost, st) {
+  if (!p.enabled) return '';
+  const where = p.path ? basename(p.path) : 'price table';
+  let l = `${st.bold('Estimated cost: ' + fmtUsd(cost))} ${st.dim(`at API list prices from ${where}${p.asOf ? ` (as of ${p.asOf})` : ''}; not your bill, and not a share of any subscription limit`)}`;
+  if (p.unpricedModels.length) l += '\n' + st.dim(`  no price for ${p.unpricedModels.join(', ')} (${p.unpriced} requests counted as $0): add ${p.unpricedModels.length === 1 ? 'it' : 'them'} with --prices <file>`);
+  return l;
+}
+
+function renderFooter(lines, L, opts, st) {
+  const c = L.calibration;
+  const notes = [];
+  notes.push(`Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the transcript at ${(1 / c.k).toFixed(1)} chars/token (${c.method === 'fit' ? 'fitted to this session' : 'default'}) and scaled so each request adds up to its reported total.`);
+  if (L.session.badLines) notes.push(`${plural(L.session.badLines, 'line')} could not be parsed and ${L.session.badLines === 1 ? 'was' : 'were'} skipped (a session still being written ends with a partial line).`);
+  if (L.session.duplicateCalls) notes.push(`${plural(L.session.duplicateCalls, 'response')} copied from another session file were not counted twice.`);
+  for (const n of notes) lines.push(st.dim(n));
+}
+
+export function renderDays(R, opts, st) {
+  const lines = [];
+  const t = R.totals;
+  lines.push(st.bold('burnwhy') + `  last ${plural(opts.days, 'day')}: ${plural(R.ledgers.length, 'session')} across ${plural(R.projects, 'project')}`);
+  lines.push('');
+  if (!t.all) {
+    lines.push('No recorded model usage in that window.');
+    return lines.join('\n') + '\n';
+  }
+  lines.push(`${st.bold(fmtTokens(t.all) + ' tokens')}: ${fmtTokens(t.read)} cache read · ${fmtTokens(t.write)} cache write · ${fmtTokens(t.fresh)} uncached input · ${fmtTokens(t.output)} output`);
+  if (opts.cost) lines.push(costLine(R.pricing, t.cost, st));
+  lines.push(st.dim(`by kind: ${categoryLine(R.causes, t.all)}`));
+  lines.push('');
+  causeTable(lines, R.causes, t.all, opts, st);
+  lines.push('');
+  lines.push(st.bold('Biggest sessions'));
+  for (const L of [...R.ledgers].sort((a, b) => b.totals.all - a.totals.all).slice(0, 5)) {
+    const s = L.session;
+    const top = L.causes.find((c) => c.tokens > 0);
+    lines.push(`  ${fmtTime(s.start)}  ${pad(s.cwd ? basename(s.cwd) : '?', 18)} ${pad(fmtTokens(L.totals.all), 7, true)}  ${st.dim(`${agentName(s.agent)} ${String(s.id).slice(0, 8)}  top: ${top ? top.label : '-'}`)}`);
+  }
+  lines.push(st.dim(`  see one: npx burnwhy --session <id>`));
+  lines.push('');
+  renderFindings(lines, R.findings, opts, st);
+  lines.push(st.dim('Token counts are what the API reported; the split by cause is an estimate from transcript content sizes, scaled to match each request.'));
+  return lines.join('\n') + '\n';
+}
+
+// ---------- JSON ----------
+
+function causeJson(c, total) {
+  return {
+    cat: c.cat,
+    label: c.label,
+    tokens: c.tokens,
+    share: total ? +(c.tokens / total).toFixed(4) : 0,
+    cacheRead: Math.round(c.read),
+    cacheWrite: Math.round(c.write),
+    uncachedInput: Math.round(c.fresh),
+    output: Math.round(c.output),
+    count: c.count,
+    ...(c.sessions ? { sessions: c.sessions } : {}),
+    ...(Number.isFinite(c.cost) && c.cost ? { estCostUsd: +c.cost.toFixed(6) } : {}),
+  };
+}
+
+export function sessionJson(L, findings) {
+  const s = L.session;
+  return {
+    agent: s.agent,
+    id: s.id,
+    file: s.file,
+    cwd: s.cwd,
+    version: s.version,
+    start: s.start ? new Date(s.start).toISOString() : null,
+    end: s.end ? new Date(s.end).toISOString() : null,
+    models: [...s.models],
+    requests: L.calls.length,
+    compactions: s.compactions.length,
+    totals: { ...L.totals, cost: undefined, ...(L.pricing.enabled ? { estCostUsd: +L.totals.cost.toFixed(6) } : {}) },
+    calibration: { tokensPerChar: +L.calibration.k.toFixed(4), fixedBaseline: Math.round(L.calibration.B), method: L.calibration.method, systemPromptInTranscript: L.calibration.hasShape },
+    causes: L.causes.filter((c) => c.tokens > 0).map((c) => causeJson(c, L.totals.all)),
+    findings: findings.map(({ id, kind, tokens, title, lines, fix }) => ({ id, kind, tokens: Math.round(tokens), title, details: lines, fix })),
+    perRequest: L.calls.map((c) => ({ ts: c.ts ? new Date(c.ts).toISOString() : null, model: c.model, input: c.T, cacheRead: c.read, cacheWrite: c.write, uncachedInput: c.fresh, output: c.output })),
+    subagents: L.subagents.map((x) => ({ agentId: x.session.agentId, description: x.session.description, requests: x.calls.length, tokens: x.totals.all })),
+    pricing: L.pricing.enabled ? { file: L.pricing.path, asOf: L.pricing.asOf, unpricedModels: L.pricing.unpricedModels } : null,
+  };
+}
+
+export function daysJson(R, opts) {
+  return {
+    days: opts.days,
+    sessions: R.ledgers.map((L) => ({ agent: L.session.agent, id: L.session.id, cwd: L.session.cwd, start: L.session.start ? new Date(L.session.start).toISOString() : null, tokens: L.totals.all })),
+    totals: { ...R.totals, cost: undefined, ...(R.pricing.enabled ? { estCostUsd: +R.totals.cost.toFixed(6) } : {}) },
+    causes: R.causes.filter((c) => c.tokens > 0).map((c) => causeJson(c, R.totals.all)),
+    findings: R.findings.map(({ id, kind, tokens, title, lines, fix, sessions }) => ({ id, kind, tokens: Math.round(tokens), sessions, title, details: lines, fix })),
+  };
+}
