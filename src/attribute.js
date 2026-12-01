@@ -26,7 +26,7 @@ import { ratesFor } from './prices.js';
 export const DEFAULT_TOKENS_PER_CHAR = 0.25;
 
 const CAT_NAMES = {
-  unseen: 'System prompt + tool definitions',
+  unseen: 'Fixed context not in the transcript',
   system: 'System prompt',
   tools: 'Built-in tool definitions',
   mcp_tools: 'MCP tool definitions',

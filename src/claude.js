@@ -301,9 +301,12 @@ class ClaudeParser {
       }
     }
     const content = Array.isArray(msg.content) ? msg.content : typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : [];
-    content.forEach((b, i) => {
+    content.forEach((b) => {
       if (!b || typeof b !== 'object') return;
-      const key = `${id}:${b.type}:${b.id || i + ':' + blockChars(b)}`;
+      // each block normally has its own line; skip a block we have already seen for this
+      // message (some builds repeat earlier blocks on later lines)
+      const body = b.text ?? b.thinking ?? b.data ?? '';
+      const key = `${id}:${b.type}:${b.id || `${blockChars(b)}:${String(body).slice(0, 120)}:${String(body).slice(-40)}`}`;
       if (this.blockSeen.has(key)) return;
       this.blockSeen.add(key);
       if (b.type === 'tool_use' || b.type === 'server_tool_use') {

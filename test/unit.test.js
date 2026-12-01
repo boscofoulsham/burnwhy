@@ -30,7 +30,7 @@ test('shellReadPath recognises single-file reads only', () => {
 
 test('mcpServerOf splits mcp__server__tool', () => {
   assert.deepEqual(mcpServerOf('mcp__playwright__browser_click'), { server: 'playwright', tool: 'browser_click' });
-  assert.deepEqual(mcpServerOf('mcp__claude_ai_Gmail__search'), { server: 'claude_ai_Gmail', tool: 'search' });
+  assert.deepEqual(mcpServerOf('mcp__my_db_v2__query'), { server: 'my_db_v2', tool: 'query' });
   assert.equal(mcpServerOf('Read'), null);
 });
 

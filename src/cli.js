@@ -96,9 +96,12 @@ async function claudeLatestFor(dir, env) {
 async function codexLatestFor(dir, env, limit = 300) {
   const list = listCodexSessions(env).slice(0, limit);
   const want = resolve(dir);
+  const home = resolve(env.HOME || env.USERPROFILE || '/');
   for (const ref of list) {
     const cwd = await codexSessionCwd(ref.path);
-    if (cwd && within(want, cwd)) return ref;
+    if (!cwd) continue;
+    // this folder, or a parent of it, but not your home folder or the filesystem root
+    if (samePlace(want, cwd) || (within(want, cwd) && !samePlace(cwd, home) && dirname(resolve(cwd)) !== resolve(cwd))) return ref;
   }
   return null;
 }
