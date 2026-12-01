@@ -1,7 +1,7 @@
 // Independent review, round 2: new variants of the round-1 findings, realistic transcripts,
-// Codex sub-agent rollouts and scale. Tests marked { todo } reproduce an open finding from
-// burnwhy.review2.md: they run and fail, and node:test reports them as TODO without failing
-// the suite. When a finding is fixed, remove its todo flag. (R2-M1, R2-L1 and R2-L2 are fixed.)
+// Codex sub-agent rollouts and scale. The tests that reproduced open findings in
+// burnwhy.review2.md (R2-M1, R2-M2, R2-L1, R2-L2) were marked { todo }; the findings are fixed and
+// the tests now run as ordinary tests.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -461,7 +461,7 @@ function codexPair(home, cwd) {
 
 // Finding R2-M2: Codex sub-agent (and fork) rollouts replay the parent's token_count events.
 test('round2: a Codex sub-agent rollout that replays its parent\'s token_count events is not double-counted in --days',
-  { todo: 'R2-M2: replayed token_count events have no id and are counted again per child' }, () => {
+  () => {
     const { home, cwd } = setup();
     codexPair(home, cwd);
     const r = run(['--days', '1', '--agent', 'codex', '--json'], { home, cwd });
@@ -470,7 +470,7 @@ test('round2: a Codex sub-agent rollout that replays its parent\'s token_count e
   });
 
 test('round2: the newest-session pick for a project does not report a Codex sub-agent rollout as the session',
-  { todo: 'R2-M2: the child rollout (with the parent\'s replayed usage) can be picked as "the session"' }, () => {
+  () => {
     const { home, cwd } = setup();
     const { parent, child } = codexPair(home, cwd);
     const now = Date.now() / 1000;
@@ -481,7 +481,115 @@ test('round2: the newest-session pick for a project does not report a Codex sub-
     const j = JSON.parse(r.out);
     // either the parent is shown, or the child is shown with only its own 400 tokens
     assert.ok(j.id === '019ad000-0000-7000-8000-00000000000a' || j.totals.all === 400, `${j.id} ${j.totals.all}`);
+    // (builder, stricter) a sub-agent is never "the session": the parent is shown, child folded in
+    assert.equal(j.id, '019ad000-0000-7000-8000-00000000000a');
+    assert.equal(j.totals.all, 1500);
   });
+
+test('round2: a Codex parent session shows its sub-agent rollout as a subagent, counting only the child\'s own usage', () => {
+  const { home, cwd } = setup();
+  codexPair(home, cwd);
+  const r = run(['--agent', 'codex', '--json'], { home, cwd });
+  assert.equal(r.code, 0, r.err);
+  const j = JSON.parse(r.out);
+  assert.equal(j.id, '019ad000-0000-7000-8000-00000000000a');
+  assert.equal(j.totals.all, 1500);
+  assert.equal(j.subagents.length, 1);
+  assert.equal(j.subagents[0].description, 'explorer');
+  assert.equal(j.subagents[0].tokens, 400);
+  assert.equal(j.causes.reduce((a, c) => a + c.tokens, 0), 1500);
+});
+
+test('round2: a Codex sub-agent opened with --session shows only its own usage and says why', () => {
+  const { home, cwd } = setup();
+  codexPair(home, cwd);
+  const r = run(['--session', '019ad000-0000-7000-8000-00000000000b', '--json'], { home, cwd });
+  assert.equal(r.code, 0, r.err);
+  const j = JSON.parse(r.out);
+  assert.equal(j.totals.all, 400);
+  assert.deepEqual(j.parent, { id: '019ad000-0000-7000-8000-00000000000a', kind: 'subagent', replayedResponsesSkipped: 2 });
+  const t = run(['--session', '019ad000-0000-7000-8000-00000000000b'], { home, cwd });
+  assert.match(t.out, /replay of its parent session \(019ad000\); the 2 responses replayed from it are counted there/);
+});
+
+test('round2: a Codex replay re-stamped as a burst right after session_meta is skipped too (codeburn\'s one-second rule)', () => {
+  const { home, cwd } = setup();
+  const day = join(home, '.codex', 'sessions', '2026', '11', '30');
+  const pid = '019ad000-0000-7000-8000-0000000000c1';
+  writeJsonl(join(day, `rollout-2026-11-30T10-00-00-${pid}.jsonl`), [
+    cx('session_meta', { id: pid, cwd, timestamp: '2026-11-30T10:00:00Z' }, '2026-11-30T10:00:00Z'),
+    tc('2026-11-30T10:00:01Z', 700, 700),
+    tc('2026-11-30T10:00:02Z', 400, 1100),
+  ]);
+  writeJsonl(join(day, 'rollout-2026-11-30T10-05-00-019ad000-0000-7000-8000-0000000000c2.jsonl'), [
+    cx('session_meta', { id: '019ad000-0000-7000-8000-0000000000c2', cwd, timestamp: '2026-11-30T10:05:00Z', parent_thread_id: pid, agent_role: 'worker' }, '2026-11-30T10:05:00Z'),
+    cx('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'fix the bug' }] }, '2026-11-30T10:05:00.100Z'),
+    tc('2026-11-30T10:05:00.200Z', 700, 700),
+    tc('2026-11-30T10:05:00.300Z', 400, 1100),
+    cx('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'own work' }] }, '2026-11-30T10:05:04Z'),
+    tc('2026-11-30T10:05:08Z', 300, 1400),
+  ]);
+  const r = run(['--days', '1', '--agent', 'codex', '--json'], { home, cwd });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).totals.all, 1100 + 300);
+});
+
+test('round2: a Codex fork skips the replayed parent usage but is still a session you can pick', () => {
+  const { home, cwd } = setup();
+  const day = join(home, '.codex', 'sessions', '2026', '11', '30');
+  const pid = '019ad000-0000-7000-8000-0000000000d1';
+  const fid = '019ad000-0000-7000-8000-0000000000d2';
+  const parent = writeJsonl(join(day, `rollout-2026-11-30T10-00-00-${pid}.jsonl`), [
+    cx('session_meta', { id: pid, cwd, timestamp: '2026-11-30T10:00:00Z' }, '2026-11-30T10:00:00Z'),
+    tc('2026-11-30T10:00:01Z', 700, 700),
+    tc('2026-11-30T10:00:02Z', 400, 1100),
+  ]);
+  const fork = writeJsonl(join(day, `rollout-2026-11-30T11-00-00-${fid}.jsonl`), [
+    cx('session_meta', { id: fid, cwd, timestamp: '2026-11-30T11:00:00Z', forked_from_id: pid }, '2026-11-30T11:00:00Z'),
+    tc('2026-11-30T10:00:01Z', 700, 700),
+    tc('2026-11-30T10:00:02Z', 400, 1100),
+    tc('2026-11-30T11:00:09Z', 1600, 2700),
+  ]);
+  const now = Date.now() / 1000;
+  utimesSync(parent, now - 60, now - 60);
+  utimesSync(fork, now, now);
+  const one = JSON.parse(run(['--agent', 'codex', '--json'], { home, cwd }).out);
+  assert.equal(one.id, fid, 'the fork is the newest session');
+  assert.equal(one.totals.all, 1600);
+  assert.equal(one.subagents.length, 0, 'a fork is not a sub-agent of its parent');
+  const days = JSON.parse(run(['--days', '1', '--agent', 'codex', '--json'], { home, cwd }).out);
+  assert.equal(days.totals.all, 1100 + 1600);
+});
+
+test('round2: with --agent codex, the no-session message names only the Codex folder and suggests --demo', () => {
+  const { home, cwd } = setup();
+  const r = run(['--agent', 'codex'], { home, cwd });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /no Codex session found/);
+  assert.doesNotMatch(r.err, /\.claude/);
+  assert.match(r.err, /npx burnwhy --demo/);
+});
+
+test('round2: Codex read fixes do not point at Claude Code\'s Read tool', () => {
+  const { home, cwd } = setup();
+  const day = join(home, '.codex', 'sessions', '2026', '11', '30');
+  const lines = [cx('session_meta', { id: '019ad000-0000-7000-8000-0000000000e1', cwd, timestamp: '2026-11-30T10:00:00Z' }, '2026-11-30T10:00:00Z')];
+  let tot = 0;
+  for (let i = 0; i < 4; i++) {
+    lines.push(cx('response_item', { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: ['bash', '-lc', 'cat src/big.rs'] }), call_id: `c${i}` }, `2026-11-30T10:00:0${i}Z`));
+    lines.push(cx('response_item', { type: 'function_call_output', call_id: `c${i}`, output: 'fn x() {}\n'.repeat(3000) }, `2026-11-30T10:00:0${i}Z`));
+    tot += 9000 * (i + 1);
+    lines.push(tc(`2026-11-30T10:00:0${i}.5Z`, 9000 * (i + 1), tot));
+  }
+  writeJsonl(join(day, 'rollout-2026-11-30T10-00-00-019ad000-0000-7000-8000-0000000000e1.jsonl'), lines);
+  const j = JSON.parse(run(['--agent', 'codex', '--json'], { home, cwd }).out);
+  const fixes = j.findings.filter((f) => f.kind === 'reread' || f.kind === 'big-output');
+  assert.ok(fixes.length > 0, 'a read finding exists');
+  for (const f of fixes) {
+    assert.doesNotMatch(f.fix, /Read (tool )?takes|offset and limit|permissions\.deny/);
+    assert.match(f.fix, /sed -n/);
+  }
+});
 
 // ---------------------------------------------------------------- scale
 

@@ -21,6 +21,6 @@ What to change   (largest first)
    1. `cargo test` returned ~10k per call (2 times), and it stayed in context for up to 6 requests: 70k
       fix: Have tests print failures only: `cargo test 2>&1 | tail -50`, or a quiet reporter (e.g. --silent, -q, --reporter=dot). Put that exact command in AGENTS.md so the agent uses it.
    2. src/invoice.rs was read 3 times (~12k of file content), costing 44k
-      fix: It did not change in between, so the earlier copies were still in context. Tell the agent it already has the file, or read only the lines needed (Read takes offset and limit).
+      fix: It did not change in between, so the earlier copies were still in context. Tell the agent it already has the file, or read only the lines needed (e.g. `sed -n '100,180p'` instead of `cat`).
 
 Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the transcript at 4.0 chars/token (fitted to this session) and scaled so each request adds up to its reported total.

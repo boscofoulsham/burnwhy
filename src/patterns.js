@@ -136,7 +136,9 @@ export function bigOutputs(L, o) {
         : `Pipe it through \`| tail -50\` (or \`| head\`, \`| grep\`), or write it to a file and grep the file. Put the short form in ${memFile}.`;
       if (atCap) fix += ' It sits right at the 30,000-character Bash output cap, so the real output was probably longer and cut off. BASH_MAX_OUTPUT_LENGTH sets that cap for every command.';
     } else if (c.cat === 'read') {
-      fix = 'Ask for the lines you need: the Read tool takes offset and limit. For big generated or vendored files, add them to permissions.deny so they are never read whole.';
+      fix = s.agent === 'codex'
+        ? "Ask for the lines you need (e.g. `sed -n '100,180p' file` or `rg -n pattern file` instead of `cat`), and say in AGENTS.md which big generated or vendored files to leave alone."
+        : 'Ask for the lines you need: the Read tool takes offset and limit. For big generated or vendored files, add them to permissions.deny so they are never read whole.';
     } else if (c.cat === 'mcp_out') {
       // https://code.claude.com/docs/en/mcp ("MCP output limits and warnings")
       fix = 'Ask the tool for less (filters, page size, fewer fields), or lower MAX_MCP_OUTPUT_TOKENS to cap what MCP tools can return.';
@@ -168,9 +170,10 @@ export function repeatedReads(L, o) {
     const path = c.key.split('|')[1];
     const edits = s.toolCalls.filter((t) => t.path === path && /^(Edit|Write|MultiEdit|NotebookEdit|apply_patch)$/.test(t.name)).length;
     const tokens = c.tokens;
+    const howTo = s.agent === 'codex' ? "e.g. `sed -n '100,180p'` instead of `cat`" : 'Read takes offset and limit';
     const fix = edits
-      ? `It was also edited ${plural(edits, 'time')}; re-reading the whole file after each edit is usually unnecessary because the edit result already shows the change. Say so in ${s.agent === 'codex' ? 'AGENTS.md' : 'CLAUDE.md'}, and read only the lines you need (Read takes offset and limit).`
-      : 'It did not change in between, so the earlier copies were still in context. Tell the agent it already has the file, or read only the lines needed (Read takes offset and limit).';
+      ? `It was also edited ${plural(edits, 'time')}; re-reading the whole file after each edit is usually unnecessary because the edit result already shows the change. Say so in ${s.agent === 'codex' ? 'AGENTS.md' : 'CLAUDE.md'}, and read only the lines you need (${howTo}).`
+      : `It did not change in between, so the earlier copies were still in context. Tell the agent it already has the file, or read only the lines needed (${howTo}).`;
     out.push({
       id: `reread:${path}`,
       kind: 'reread',

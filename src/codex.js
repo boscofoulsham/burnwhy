@@ -20,6 +20,18 @@
 //     function_call_output{call_id, output: string | [content items]}, custom_tool_call{name, input,
 //     call_id}, custom_tool_call_output, local_shell_call{action:{command:[...]}}, web_search_call.
 //   - token_count re-emits identical info several times per response; identical totals are skipped.
+//
+// SUB-AGENTS AND FORKS: a spawned sub-agent or a fork gets its own rollout that starts by replaying
+// the parent's history, token_count events included. SessionMeta names the parent: forked_from_id,
+// parent_thread_id, or source.subagent.thread_spawn.parent_thread_id, with agent_role and
+// agent_nickname for sub-agents (protocol.rs, SessionMeta and SubAgentSource::ThreadSpawn). The
+// replayed items are real context for the child, but their usage belongs to the parent, so usage
+// events are skipped while the replay lasts. The replay rule is codeburn's
+// (docs/providers/codex.md, "Forks and replayed history"; CHANGELOG 0.9.25): events stamped before
+// the child's session_meta are replay, and so is a re-stamped burst right after it, each event
+// within one second of the previous one. Cumulative token_count snapshots are also keyed by
+// <parent or own id>:<totals>, so an exact replay that escapes the burst rule is still counted
+// once when several rollouts are read together (--days).
 
 import { readdirSync, statSync } from 'node:fs';
 import { join, basename } from 'node:path';
@@ -70,9 +82,29 @@ export function listCodexSessions(env = process.env) {
 
 /** The cwd recorded in the rollout's session_meta line, or null. */
 export async function codexSessionCwd(path) {
+  return (await codexSessionMeta(path)).cwd;
+}
+
+/** Who a rollout belongs to: its parent thread when it is a sub-agent or a fork. */
+export function metaInfo(p) {
+  if (!p || typeof p !== 'object') return { id: null, cwd: null, parentId: null, kind: null, role: null };
+  const spawn = p.source && typeof p.source === 'object' && p.source.subagent && typeof p.source.subagent === 'object' ? p.source.subagent.thread_spawn : null;
+  const spawnParent = spawn && typeof spawn === 'object' ? spawn.parent_thread_id : null;
+  const parent = p.parent_thread_id || spawnParent || null;
+  const kind = parent ? 'subagent' : p.forked_from_id ? 'fork' : null;
+  const role = p.agent_role || p.agent_nickname || (spawn && (spawn.agent_role || spawn.agent_type || spawn.agent_nickname)) || null;
+  return {
+    id: p.id ? String(p.id) : null,
+    cwd: typeof p.cwd === 'string' ? p.cwd : null,
+    parentId: parent ? String(parent) : p.forked_from_id ? String(p.forked_from_id) : null,
+    kind,
+    role: role ? clean(role) : null,
+  };
+}
+
+export async function codexSessionMeta(path) {
   const first = await readFirstObject(path);
-  if (first && first.type === 'session_meta' && first.payload && typeof first.payload.cwd === 'string') return first.payload.cwd;
-  return null;
+  return metaInfo(first && first.type === 'session_meta' ? first.payload : null);
 }
 
 function textChars(content) {
@@ -120,6 +152,20 @@ export async function parseCodexSession(path, opts = {}) {
   // response ids are deduped even within one rollout: forks replay their parent's records
   const seen = opts.seenMsgIds || new Set();
   let itemsSinceCount = false;
+  // replay of a parent's history at the start of a sub-agent or fork rollout (see top of file)
+  let replay = null; // { metaMs, lastMs } while replaying
+  const inReplay = (ts) => {
+    if (!replay) return false;
+    const ms = ts ? Date.parse(ts) : NaN;
+    if (!Number.isFinite(ms)) return true;
+    if (ms < replay.metaMs) return true;
+    if (ms - replay.lastMs <= 1000) {
+      replay.lastMs = ms;
+      return true;
+    }
+    replay = null;
+    return false;
+  };
 
   const markOutput = () => {
     if (outputMark === null) outputMark = s.timeline.length;
@@ -156,9 +202,18 @@ export async function parseCodexSession(path, opts = {}) {
     const ts = o.timestamp ?? null;
     if (ts) touchTime(s, ts);
     const p = o.payload && typeof o.payload === 'object' ? o.payload : {};
+    const replayed = o.type !== 'session_meta' && inReplay(ts);
     switch (o.type) {
       case 'session_meta': {
         if (!s.id && p.id) s.id = String(p.id);
+        const meta = metaInfo(p);
+        if (meta.kind && !s.parentId) {
+          s.parentId = meta.parentId;
+          s.childKind = meta.kind;
+          if (meta.role) s.description = meta.role;
+          const ms = Date.parse(p.timestamp || ts || '');
+          if (Number.isFinite(ms)) replay = { metaMs: ms, lastMs: ms };
+        }
         if (typeof p.cwd === 'string') s.cwd = p.cwd;
         if (p.cli_version) s.version = String(p.cli_version);
         const instr = typeof p.instructions === 'string' ? p.instructions : typeof p.base_instructions === 'string' ? p.base_instructions : p.base_instructions && typeof p.base_instructions.text === 'string' ? p.base_instructions.text : '';
@@ -184,6 +239,10 @@ export async function parseCodexSession(path, opts = {}) {
       case 'token_usage_record': {
         if (p.usage && typeof p.usage === 'object' && Number.isFinite(Number(p.usage.input_tokens))) {
           useRecords = true;
+          if (replayed) {
+            s.replayedCalls++; // the parent's response: counted from the parent's own rollout
+            return;
+          }
           addCall(p.usage, p.response_id ? `codex:${p.response_id}` : null, ts, p.model);
         }
         return;
@@ -199,7 +258,13 @@ export async function parseCodexSession(path, opts = {}) {
         if (tot === lastTotal && (tot[0] === 'T' || !itemsSinceCount)) return;
         lastTotal = tot;
         itemsSinceCount = false;
-        addCall(info.last_token_usage, null, ts, null);
+        // a cumulative snapshot identifies one response of one thread family across rollouts
+        const key = tot[0] === 'T' ? `codex:${s.parentId || s.id || path}:${tot.slice(1)}` : null;
+        if (replayed) {
+          s.replayedCalls++;
+          return;
+        }
+        addCall(info.last_token_usage, key, ts, null);
         return;
       }
       case 'response_item':
@@ -288,4 +353,28 @@ export async function parseCodexSession(path, opts = {}) {
   s.badLast = r.badLast;
   if (!s.id) s.id = basename(path).replace(/\.jsonl$/, '');
   return s;
+}
+
+/**
+ * Sub-agent rollouts spawned by the given thread (and by their own sub-agents), parsed with the
+ * shared seen-set so their replay of the parent is skipped. Only rollouts written after the parent
+ * started are opened.
+ */
+export async function codexSubagents(parent, env = process.env, opts = {}, depth = 0, visited = new Set()) {
+  if (!parent.id || depth > 3 || visited.has(parent.id)) return [];
+  visited.add(parent.id);
+  const since = parent.start ? parent.start - 60000 : 0;
+  const list = opts.list || listCodexSessions(env);
+  const out = [];
+  for (const ref of list) {
+    if (ref.mtimeMs < since || ref.path === parent.file) continue;
+    const meta = await codexSessionMeta(ref.path);
+    if (meta.kind !== 'subagent' || meta.parentId !== parent.id) continue;
+    const sub = await parseCodexSession(ref.path, { seenMsgIds: opts.seenMsgIds });
+    sub.agentId = sub.id;
+    sub.description = sub.description || `sub-agent ${String(sub.id).slice(0, 8)}`;
+    sub.subagents = await codexSubagents(sub, env, { ...opts, list }, depth + 1, visited);
+    out.push(sub);
+  }
+  return out;
 }

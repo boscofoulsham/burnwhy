@@ -28,6 +28,9 @@ export function newSession(agent, file) {
     toolCalls: [], // { name, ts, path?, command?, server? } every tool the model asked for
     badLines: 0,
     duplicateCalls: 0,
+    replayedCalls: 0, // Codex sub-agents and forks: the parent's usage, replayed at the start
+    parentId: null, // Codex sub-agents and forks: the parent thread
+    childKind: null, // 'subagent' | 'fork'
     description: null, // subagents only
     agentId: null,
   };

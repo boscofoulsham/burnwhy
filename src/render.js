@@ -158,7 +158,7 @@ function renderFooter(lines, L, opts, st) {
   const notes = [];
   const cf = L.confidence;
   if (cf && cf.hiddenShare >= 0.05) {
-    notes.push(`Low confidence: ${pct(cf.hidden, L.totals.input)} of input (${fmtTokens(cf.hidden)} tokens) could not be matched to anything in the transcript, such as PDFs, large images or server-side tool expansions. It is listed as its own cause rather than blamed on visible content.${L.calibration.hasShape ? '' : ' The inferred system prompt line may include some of it too.'}${cf.worst ? ` Worst request: #${cf.worst.request}, ${pct(cf.worst.share, 1)} of its input unexplained.` : ''}`);
+    notes.push(`Low confidence: ${pct(cf.hidden, L.totals.input)} of input (${fmtTokens(cf.hidden)} tokens) could not be matched to anything in the ${L.session.agent === 'codex' ? 'rollout' : 'transcript'}, such as PDFs, large images or server-side tool expansions. It is listed as its own cause rather than blamed on visible content.${L.calibration.hasShape ? '' : ' The inferred system prompt line may include some of it too.'}${cf.worst ? ` Worst request: #${cf.worst.request}, ${pct(cf.worst.share, 1)} of its input unexplained.` : ''}`);
   } else if (cf && cf.worst && cf.worst.share >= 0.3) {
     notes.push(`Request #${cf.worst.request}: ${pct(cf.worst.share, 1)} of its input could not be matched to transcript content.`);
   }
@@ -170,6 +170,7 @@ function renderFooter(lines, L, opts, st) {
   }
   if (Math.abs(L.drift || 0) > 0.5) notes.push(`Internal check: the attribution is off from the reported total by ${Math.round(L.drift)} tokens. Please report this.`);
   if (L.session.duplicateCalls) notes.push(`${plural(L.session.duplicateCalls, 'response')} copied from another session file were not counted twice.`);
+  if (L.session.replayedCalls) notes.push(`This ${L.session.childKind === 'fork' ? 'fork' : 'sub-agent'} starts with a replay of its parent session (${String(L.session.parentId).slice(0, 8)}); the ${plural(L.session.replayedCalls, 'response')} replayed from it are counted there, not here.`);
   for (const n of notes) lines.push(st.dim(n));
 }
 
@@ -230,6 +231,7 @@ export function sessionJson(L, findings) {
     start: s.start ? new Date(s.start).toISOString() : null,
     end: s.end ? new Date(s.end).toISOString() : null,
     models: [...s.models],
+    ...(s.parentId ? { parent: { id: s.parentId, kind: s.childKind, replayedResponsesSkipped: s.replayedCalls } } : {}),
     requests: L.calls.length,
     compactions: s.compactions.length,
     totals: { ...L.totals, cost: undefined, ...(L.pricing.enabled ? { estCostUsd: +L.totals.cost.toFixed(6) } : {}) },

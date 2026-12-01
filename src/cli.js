@@ -4,7 +4,7 @@ import { existsSync, statSync, readFileSync } from 'node:fs';
 import { resolve, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listClaudeSessions, sessionsForCwd, parseClaudeSession, claudeConfigDir, encodeProjectDir, peekClaudeCwd } from './claude.js';
-import { listCodexSessions, parseCodexSession, codexSessionCwd, codexHome } from './codex.js';
+import { listCodexSessions, parseCodexSession, codexSessionCwd, codexSessionMeta, codexSubagents, codexHome } from './codex.js';
 import { readFirstObject } from './jsonl.js';
 import { attribute, mergeLedgers } from './attribute.js';
 import { detectAll, DEFAULTS } from './patterns.js';
@@ -62,6 +62,14 @@ async function parseAny(ref, opts) {
   return ref.agent === 'codex' ? parseCodexSession(ref.path, opts) : parseClaudeSession(ref.path, opts);
 }
 
+/** One session for the single-session report: Codex sub-agent rollouts are folded in as subagents. */
+async function parseOne(ref, env) {
+  const seenMsgIds = new Set();
+  const s = await parseAny(ref, { seenMsgIds });
+  if (ref.agent === 'codex') s.subagents = await codexSubagents(s, env, { seenMsgIds });
+  return s;
+}
+
 function samePlace(a, b) {
   const x = resolve(a), y = resolve(b);
   return process.platform === 'win32' || process.platform === 'darwin' ? x.toLowerCase() === y.toLowerCase() : x === y;
@@ -117,7 +125,10 @@ async function codexLatestFor(dir, env, limit = 300) {
   const want = resolve(dir);
   const home = resolve(env.HOME || env.USERPROFILE || '/');
   for (const ref of list) {
-    const cwd = await codexSessionCwd(ref.path);
+    const meta = await codexSessionMeta(ref.path);
+    // a sub-agent's rollout is part of its parent's session, never "the session" on its own
+    if (meta.kind === 'subagent') continue;
+    const cwd = meta.cwd;
     if (!cwd) continue;
     // this folder, or a parent of it, but not your home folder or the filesystem root
     if (samePlace(want, cwd) || (within(want, cwd) && !samePlace(cwd, home) && dirname(resolve(cwd)) !== resolve(cwd))) return ref;
@@ -240,16 +251,19 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       const x = a.agent === 'claude' ? null : await codexLatestFor(project, env);
       ref = c && x ? (c.mtimeMs >= x.mtimeMs ? c : x) : c || x;
       if (!ref) {
+        const where = [];
+        if (a.agent !== 'codex') where.push(`${join(claudeConfigDir(env), 'projects', encodeProjectDir(project))} (and parent folders)`);
+        if (a.agent !== 'claude') where.push(join(codexHome(env), 'sessions'));
         err.write(
           `burnwhy: no ${a.agent === 'codex' ? 'Codex' : a.agent === 'claude' ? 'Claude Code' : 'Claude Code or Codex'} session found for ${project}\n` +
-            `  looked in ${join(claudeConfigDir(env), 'projects', encodeProjectDir(project))} (and parent folders)` +
-            `${a.agent === 'claude' ? '' : ` and ${join(codexHome(env), 'sessions')}`}\n` +
-            `  try: npx burnwhy --days 7   or   npx burnwhy --session <id>\n`,
+            `  looked in ${where.join(' and ')}\n` +
+            `  try: npx burnwhy --days 7   or   npx burnwhy --session <id>\n` +
+            `  or see what the report looks like: npx burnwhy --demo\n`,
         );
         return 1;
       }
     }
-    const s = await parseAny(ref, { seenMsgIds: new Set() });
+    const s = await parseOne(ref, env);
     const L = attribute(s, { prices });
     const findings = detectAll(L, opts);
     out.write(a.json ? JSON.stringify(sessionJson(L, findings), null, 2) + '\n' : renderSession(L, findings, opts, st));
