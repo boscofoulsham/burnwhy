@@ -1,0 +1,56 @@
+{
+  "cwd": "/home/dev/shop-api",
+  "claude": {
+    "id": "4f1c2d9e-8b7a-4c3e-9d21-6a5b0c7e3f10",
+    "subagentId": "a7c41e2b9d03f5e1",
+    "mainCalls": 16,
+    "subCalls": 45,
+    "main": {
+      "read": 611029,
+      "write": 142448,
+      "fresh": 48,
+      "output": 5070
+    },
+    "sub": {
+      "read": 607922,
+      "write": 24244,
+      "fresh": 135,
+      "output": 4620
+    },
+    "all": 1395516,
+    "carried": {
+      "skills": 11448.5,
+      "claudemd": 31850,
+      "deferred": 2166.5,
+      "prompt": 485.5,
+      "orders.ts": 186000,
+      "npm test": 195000,
+      "webfetch": 9000,
+      "summary": 3047.5,
+      "claudemd2": 4550
+    },
+    "idleMissCallIndex": 10,
+    "hidden": 1500
+  },
+  "old": {
+    "id": "0b8e7f6a-5d4c-4b3a-8291-0f1e2d3c4b5a",
+    "calls": 9,
+    "sideCalls": 4,
+    "mainAll": 147337,
+    "all": 184903,
+    "hidden": 14000
+  },
+  "codex": {
+    "id": "019ad5e2-7c41-7b90-a3f2-5d18c0e4b6a1",
+    "calls": 7,
+    "input": 160266,
+    "cached": 121585,
+    "output": 1550,
+    "carried": {
+      "prompt": 89.25,
+      "cargo test": 70000,
+      "invoice.rs": 44000
+    },
+    "hidden": 3000
+  }
+}
