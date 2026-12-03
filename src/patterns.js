@@ -195,7 +195,8 @@ export function findMisses(calls) {
   const oneHour = calls.some((c) => c.write1h > 0);
   for (let i = 1; i < calls.length; i++) {
     const p = calls[i - 1], c = calls[i];
-    if (c.segment !== p.segment || p.T < 2000) continue;
+    // after a compaction or a /rewind the context is meant to be smaller: not a cache miss
+    if (c.segment !== p.segment || c.rewound || p.T < 2000) continue;
     if (c.read >= 0.5 * p.T) continue;
     const rewritten = Math.min(c.write + c.fresh, p.T - c.read);
     if (rewritten < 1000) continue;

@@ -5,6 +5,7 @@
 //   { t: 'call', c }        one request to the model, with the usage the API reported (index into calls[])
 //   { t: 'shape', hash }    the system prompt + tool definitions in effect from here on changed
 //   { t: 'compact', ... }   the conversation was compacted: earlier history left the context
+//   { t: 'rewind', drop }   a /rewind: the history items in drop[] left the context
 // The attribution step replays this timeline to work out what was in context at each call.
 
 import { win32, posix } from 'node:path';
@@ -24,6 +25,7 @@ export function newSession(agent, file) {
     timeline: [],
     shapes: new Map(), // hash -> array of item indexes (fixed context)
     compactions: [],
+    rewinds: 0, // Claude Code /rewind forks that took messages out of the context
     subagents: [],
     toolCalls: [], // { name, ts, path?, command?, server? } every tool the model asked for
     badLines: 0,

@@ -221,12 +221,16 @@ test('round4: a big Opus-style screenshot (4.8k tokens, 3x the placeholder) is f
 // request carried a PDF itself (caught by the fixed-part cap), its residual is the base, and a PDF
 // right after a later compaction is not found as a step (steps=0); the rate fit drops ~9%.
 test('round4: a PDF after a compaction is found even when the session\'s first message also had one',
-  { todo: 'R4-L3: earlier segment starts with a document set the base too high' },
   async () => {
     const st = at({ 20: [{ k: 'compact' }, { k: 'pdf', pages: 20 }] });
     st.splice(1, 0, { k: 'pdf', pages: 30 });
-    const { L } = await gen({ steps: st });
+    const { L, g } = await gen({ steps: st });
     assert.ok(L.calibration.steps >= 1, `steps=${L.calibration.steps}, k=${L.calibration.k.toFixed(4)}`);
+    // builder (round-4 fix): the first message's PDF is left out of the rate fit too, so the rate
+    // stays where it is without PDFs (0.2992), and npm test near its usual over-charge
+    assert.ok(Math.abs(L.calibration.k / 0.2992 - 1) < 0.02, `k=${L.calibration.k.toFixed(4)}`);
+    const npm = npmOf(L) / g.truth['npm test'];
+    assert.ok(npm > 1 && npm < 1.1, `npm test ${npm.toFixed(3)}x`);
   });
 
 // ================================================================ R3-M5 (Node 22+)
@@ -251,7 +255,6 @@ test('round4: Node 22+ everywhere (engines, CI matrix, README), no Node 18/20 le
 // collapses: here k fell from ~0.30 to 0.11, npm test got about half its true tokens, the fixed
 // part tripled and 140k tokens were called "content the transcript does not show" (there is none).
 test('round4: after a /rewind, abandoned messages are no longer charged and nothing is called hidden',
-  { todo: 'R4-M1: rewound branches are replayed as if still in context' },
   async () => {
     const log = { k: 'tool', name: 'Bash', input: { command: 'cat build.log' }, chars: 60000, dens: 0.28, label: 'build.log' };
     const { L, g } = await gen({ steps: at({ 10: [{ k: 'mark', name: 'a' }, { k: 'prompt', chars: 300 }, log, log], 20: [{ k: 'rewind', name: 'a' }, { k: 'prompt', chars: 300 }] }) });

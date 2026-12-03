@@ -259,6 +259,20 @@ export function usageParts(u, model) {
   return [...(matches ? execs : [top]), ...extras];
 }
 
+/** A prompt the user typed (or pasted, or attached a file to): not a tool result, reminder or summary. */
+function isTypedPrompt(o) {
+  if (o.type !== 'user' || o.isMeta || o.isCompactSummary || o.isVisibleInTranscriptOnly) return false;
+  const c = o.message && o.message.content;
+  const typed = (t) => {
+    const x = String(t || '').trimStart();
+    return x.length > 0 && !x.startsWith('<system-reminder>') && !x.startsWith('<local-command-') && !x.startsWith('Caveat:');
+  };
+  if (typeof c === 'string') return typed(c);
+  if (!Array.isArray(c) || !c.length) return false;
+  if (c.some((b) => b && b.type === 'tool_result')) return false;
+  return c.some((b) => b && (b.type === 'image' || b.type === 'document' || (b.type === 'text' && typed(b.text))));
+}
+
 const LISTING_ATTACHMENTS = new Set(['skill_listing', 'agent_listing_delta', 'mcp_instructions_delta', 'deferred_tools_delta']);
 
 // ---------- parser ----------
@@ -277,14 +291,101 @@ class ClaudeParser {
     this.agentLinks = new Map(); // agentId -> {description, toolUseId}
     this.currentShape = null;
     this.toolDefs = new Map(); // tool name -> full definition size, for tools loaded by tool search
+    // the message tree, for /rewind (see checkRewind)
+    this.lineNo = 0;
+    this.tree = new Map(); // uuid -> line record
+    this.segLines = []; // line records of the current compaction segment, in file order
+    this.segStart = 0; // line number where the current segment starts
   }
 
   handle(o) {
+    const tl = this.s.timeline.length;
+    let rec = null;
     try {
+      if (!(this.routeSidechains && o && o.isSidechain === true)) rec = this.track(o);
       this.dispatch(o);
     } catch {
       this.errors++; // a line we cannot make sense of is skipped, never fatal
     }
+    if (!rec) return;
+    // the history items this line added (Claude lines only ever append to the timeline)
+    for (let j = tl; j < this.s.timeline.length; j++) if (this.s.timeline[j].t === 'item') rec.items.push(this.s.timeline[j].i);
+  }
+
+  // ---------- /rewind ----------
+  //
+  // Claude Code transcripts are a tree: every line has a uuid and a parentUuid. /rewind ("Restore
+  // conversation", also Esc Esc) puts you back at an earlier prompt; "Claude Code saves the rewound
+  // conversation together with" your next prompt (https://code.claude.com/docs/en/checkpointing),
+  // whose parentUuid points back to the message before the prompt you rewound to. The abandoned
+  // messages stay in the file but are no longer sent. Other branches in the tree are not rewinds:
+  // parallel tool calls can record a tool_result and the next tool_use as siblings, and compaction
+  // replays messages with new uuids but the same parent and timestamp; "a real rewind means the
+  // user typed a new message at a different time" (claude-code-log's DAG notes,
+  // https://daaain.github.io/claude-code-log/development/dag/). So a rewind is recognised only by
+  // that signal: a typed prompt whose parent already has another typed prompt below it (through
+  // structural lines only), sent at a different time. What leaves the context is everything that
+  // descends from a typed prompt written after the fork point.
+
+  /** Records the line in the message tree and, for a typed prompt, checks for a rewind first. */
+  track(o) {
+    if (!o || typeof o !== 'object') return null;
+    const no = ++this.lineNo;
+    const boundary = o.type === 'system' && o.subtype === 'compact_boundary';
+    if (boundary) {
+      this.segLines = [];
+      this.segStart = no;
+    }
+    const prompt = isTypedPrompt(o);
+    if (prompt && typeof o.parentUuid === 'string') this.checkRewind(o);
+    const uuid = typeof o.uuid === 'string' && o.uuid ? o.uuid : null;
+    if (!uuid || this.tree.has(uuid)) {
+      // no uuid (or a repeated one): its items go with the line before it
+      return this.segLines.length ? this.segLines[this.segLines.length - 1] : null;
+    }
+    const conv = (o.type === 'user' || o.type === 'assistant') && !o.isMeta;
+    const rec = { uuid, parent: typeof o.parentUuid === 'string' ? o.parentUuid : null, no, pos: this.segLines.length, prompt, conv, ts: o.timestamp ?? null, items: [], dead: false };
+    this.tree.set(uuid, rec);
+    this.segLines.push(rec);
+    return rec;
+  }
+
+  checkRewind(o) {
+    const P = this.tree.get(o.parentUuid);
+    // the fork point must be in the current compaction segment, and not the line just before
+    if (!P || P.no < this.segStart || P.pos < 0 || this.segLines[P.pos] !== P) return;
+    if (P.pos === this.segLines.length - 1) return;
+    const after = this.segLines.slice(P.pos + 1);
+    // is there an earlier typed prompt hanging off P (through structural lines only), typed at a
+    // different time? That prompt is the one the user rewound to.
+    const reachesP = (L) => {
+      let cur = L.parent;
+      for (let guard = 0; cur && guard < 10000; guard++) {
+        if (cur === P.uuid) return true;
+        const r = this.tree.get(cur);
+        if (!r || r.no <= P.no || r.conv) return false;
+        cur = r.parent;
+      }
+      return false;
+    };
+    const t = o.timestamp ?? null;
+    if (!after.some((L) => L.prompt && !L.dead && (t === null || L.ts !== t) && reachesP(L))) return;
+    // everything below a typed prompt written after P leaves the context
+    const gone = new Set();
+    const drop = [];
+    for (const L of after) {
+      const par = L.parent ? this.tree.get(L.parent) : null;
+      if (L.dead || L.prompt || (par && par.no > P.no && gone.has(par.uuid))) {
+        gone.add(L.uuid);
+        if (!L.dead) {
+          L.dead = true;
+          for (const i of L.items) drop.push(i);
+        }
+      }
+    }
+    if (!drop.length) return;
+    this.s.rewinds++;
+    this.s.timeline.push({ t: 'rewind', drop });
   }
 
   dispatch(o) {

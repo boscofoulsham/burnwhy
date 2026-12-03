@@ -170,6 +170,7 @@ function renderFooter(lines, L, opts, st) {
       : `${plural(L.session.badLines, 'line')} could not be parsed and ${L.session.badLines === 1 ? 'was' : 'were'} skipped (damaged lines, for example after a crash; complete entries glued onto them were recovered).`);
   }
   if (Math.abs(L.drift || 0) > 0.5) notes.push(`Internal check: the attribution is off from the reported total by ${Math.round(L.drift)} tokens. Please report this.`);
+  if (L.session.rewinds) notes.push(`${plural(L.session.rewinds, 'rewind')} (/rewind or Esc Esc) took messages out of the context; they are charged only up to the rewind.`);
   if (L.session.duplicateCalls) notes.push(`${plural(L.session.duplicateCalls, 'response')} copied from another session file were not counted twice.`);
   if (L.session.replayedCalls) notes.push(`This ${L.session.childKind === 'fork' ? 'fork' : 'sub-agent'} starts with a replay of its parent session (${String(L.session.parentId).slice(0, 8)}); the ${plural(L.session.replayedCalls, 'response')} replayed from it are counted there, not here.`);
   for (const n of notes) lines.push(st.dim(n));
@@ -236,7 +237,7 @@ export function sessionJson(L, findings) {
     requests: L.calls.length,
     compactions: s.compactions.length,
     totals: { ...L.totals, cost: undefined, ...(L.pricing.enabled ? { estCostUsd: +L.totals.cost.toFixed(6) } : {}) },
-    calibration: { tokensPerChar: +L.calibration.k.toFixed(4), fixedBaseline: Math.round(L.calibration.B), method: L.calibration.method, systemPromptInTranscript: L.calibration.hasShape, newTokenizerRatio: L.calibration.tokenizerRatio ? +L.calibration.tokenizerRatio.toFixed(4) : null },
+    calibration: { tokensPerChar: +L.calibration.k.toFixed(4), fixedBaseline: Math.round(L.calibration.B), method: L.calibration.method, systemPromptInTranscript: L.calibration.hasShape, newTokenizerRatio: L.calibration.tokenizerRatio ? +L.calibration.tokenizerRatio.toFixed(4) : null, rewinds: L.session.rewinds || 0 },
     confidence: { unexplainedInput: Math.round(L.confidence.hidden), unexplainedShare: +L.confidence.hiddenShare.toFixed(4), worstRequest: L.confidence.worst ? { request: L.confidence.worst.request, unexplainedShare: +L.confidence.worst.share.toFixed(4) } : null },
     causes: L.causes.filter((c) => c.tokens > 0).map((c) => causeJson(c, L.totals.all)),
     findings: findings.map(({ id, kind, tokens, title, lines, fix }) => ({ id, kind, tokens: Math.round(tokens), title, details: lines, fix })),

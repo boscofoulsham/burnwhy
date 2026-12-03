@@ -69,7 +69,13 @@ function* replay(s) {
   const runs = [];
   const fixedRuns = new Map();
   let fixed = null;
-  let hist = { idx: [], cum: [0], dcum: [0], seen: 0, d: null };
+  const newHist = () => ({ idx: [], cum: [0], dcum: [0], seen: 0, d: null, forkN: 0, pos: null });
+  const add = (run, i) => {
+    run.idx.push(i);
+    run.cum.push(run.cum[run.cum.length - 1] + s.items[i].chars);
+    run.dcum.push(run.dcum[run.dcum.length - 1] + (s.items[i].docChars || 0));
+  };
+  let hist = newHist();
   runs.push(hist);
   let segment = 0;
   const shapeRun = (hash) => {
@@ -83,15 +89,23 @@ function* replay(s) {
     return fixedRuns.get(hash);
   };
   for (const ev of s.timeline) {
-    if (ev.t === 'item') {
-      hist.idx.push(ev.i);
-      hist.cum.push(hist.cum[hist.cum.length - 1] + s.items[ev.i].chars);
-      hist.dcum.push(hist.dcum[hist.dcum.length - 1] + (s.items[ev.i].docChars || 0));
-    } else if (ev.t === 'shape') fixed = shapeRun(ev.hash);
+    if (ev.t === 'item') add(hist, ev.i);
+    else if (ev.t === 'shape') fixed = shapeRun(ev.hash);
     else if (ev.t === 'compact') {
-      hist = { idx: [], cum: [0], dcum: [0], seen: 0, d: null };
+      hist = newHist();
       runs.push(hist);
       segment++;
+    } else if (ev.t === 'rewind') {
+      // a /rewind: the abandoned items leave the history. The rest goes on in a new run (history
+      // only grows within a run); forkN is how many items it shares with the old run unchanged.
+      const drop = new Set(ev.drop);
+      const forkN = hist.idx.findIndex((i) => drop.has(i));
+      if (forkN < 0) continue;
+      const h = newHist();
+      for (const i of hist.idx) if (!drop.has(i)) add(h, i);
+      h.forkN = forkN;
+      hist = h;
+      runs.push(hist);
     } else if (ev.t === 'call') yield { c: ev.c, fixed, fn: fixed ? fixed.idx.length : 0, hist, n: hist.idx.length, segment, runs };
   }
 }
@@ -190,19 +204,20 @@ function median(a) {
  * of the segment's steps so far), the level taken out of the rate fit, and the steps themselves
  * (where in the history they sit).
  */
-export function findSteps(ctx, k) {
+export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
   const level = new Float64Array(ctx.length);
   const fitLevel = new Float64Array(ctx.length);
   const steps = [];
   const live = (p) => !p.side && p.T > 0;
   const tn = (p) => p.Tn ?? p.T;
   const dOf = (p) => p.d || 0;
-  // next request of the same segment, for the persistence check
+  // next request of the same segment and history run (a /rewind starts a new run), for the
+  // persistence check
   const next = new Int32Array(ctx.length).fill(-1);
-  for (let i = ctx.length - 1, nx = -1, seg = null; i >= 0; i--) {
+  for (let i = ctx.length - 1, nx = -1, run = null; i >= 0; i--) {
     if (!live(ctx[i])) continue;
-    if (ctx[i].segment !== seg) {
-      seg = ctx[i].segment;
+    if (ctx[i].hist !== run) {
+      run = ctx[i].hist;
       nx = -1;
     }
     next[i] = nx;
@@ -215,38 +230,91 @@ export function findSteps(ctx, k) {
     for (let j = from; j < p.n; j++) if (dc[j + 1] > dc[j]) return j + 1;
     return from;
   };
-  let seg = null, H = 0, F = 0, prev = -1, ref = [];
-  const starts = []; // first request of each earlier segment: residual (less hidden), size, doc chars
+  // The first request of each compaction segment carries the fixed part and little else, so its
+  // residual is the reference for documents that arrive with a segment's first request. Starts
+  // with an image or document of their own are no reference (their residual includes the block's
+  // real size); with none left, the fixed part is taken as at most what a system prompt and tool
+  // definitions plausibly are (the cap that also splits the inferred fixed part in the report).
+  const startRef = new Map(); // segment -> reference residual from the other segments' starts
+  {
+    const st0 = [];
+    for (let i = 0, sg = null; i < ctx.length; i++) {
+      const p = ctx[i];
+      if (!live(p) || p.segment === sg) continue;
+      sg = p.segment;
+      st0.push({ segment: sg, r: tn(p) - k * p.x, x: p.x, d: dOf(p) });
+    }
+    for (const z of st0) {
+      if (!z.d) continue;
+      const pool = st0.filter((y) => !y.d && y !== z);
+      const m = pool.length ? [...pool].sort((u, v) => u.r - v.r)[pool.length >> 1] : null;
+      startRef.set(z.segment, m ? { r: m.r, x: m.x } : { r: cap, x: null });
+    }
+  }
+  const extra = new Float64Array(ctx.length); // document excess at the session's first request, per request
+  let seg = null, H = 0, F = 0, E = 0, prev = -1, ref = [];
+  let firstSeg = true;
+  const segSteps = []; // steps of the current segment
   for (let i = 0; i < ctx.length; i++) {
     const p = ctx[i];
     if (!live(p)) continue;
     let first = false;
     if (p.segment !== seg) {
+      if (seg !== null) firstSeg = false;
       seg = p.segment;
       H = 0;
       F = 0;
+      E = 0;
       prev = -1;
       ref = [];
+      segSteps.length = 0;
       first = true;
+    }
+    const rewound = prev >= 0 && ctx[prev].hist !== p.hist;
+    if (rewound) {
+      // after a /rewind only the steps whose content is still in the history are carried
+      H = 0;
+      F = 0;
+      for (const stp of segSteps) {
+        if (stepPos(stp, p.hist) < 0) continue;
+        H += stp.size;
+        F += stp.fit;
+      }
     }
     const R = tn(p) - k * p.x;
     let base = null, dx = 0, dd = 0, pos = 0;
     if (prev >= 0) {
       // the level before this request: the previous request's, unless that was a one-off dip
       base = Math.max(ref[ref.length - 1], median(ref));
-      dx = p.x - ctx[prev].x;
-      dd = dOf(p) - dOf(ctx[prev]);
-      pos = ctx[prev].n;
-    } else if (starts.length && dOf(p) > 0) {
-      // first request after a compaction, with an image or document in it: no previous request in
-      // this segment, so compare it with the first request of earlier segments, which also carried
-      // the fixed part and little else. Only with a document: without one, the difference between
-      // two segment starts (what Claude Code re-adds after a compaction, say) is not clear evidence.
-      const z = [...starts].sort((u, v) => u.r - v.r)[starts.length >> 1];
-      base = z.r;
-      dd = dOf(p);
-      dx = Math.max(0, p.x - dd - (z.x - z.d)) + dd;
-      pos = 0;
+      if (rewound) {
+        // compare with the history as it was at the point the conversation was rewound to
+        pos = Math.min(p.hist.forkN, p.n);
+        dx = p.hist.cum[p.n] - p.hist.cum[pos];
+        dd = p.hist.dcum[p.n] - p.hist.dcum[pos];
+      } else {
+        dx = p.x - ctx[prev].x;
+        dd = dOf(p) - dOf(ctx[prev]);
+        pos = ctx[prev].n;
+      }
+    } else if (first && dOf(p) > 0 && startRef.has(seg)) {
+      const z = startRef.get(seg);
+      if (firstSeg) {
+        // The session's first request, with an image or document in it. Its excess over the
+        // reference stays on every request of this segment like a fixed part, and is charged with
+        // it (the part above the cap shows as fixed context above the expected size), but it is
+        // left out of the rate fit: later segments don't carry it, and an intercept that changes
+        // between segments skews the fitted rate.
+        E = Math.max(0, R - z.r);
+      } else {
+        // first request after a compaction, with an image or document in it: no previous request
+        // in this segment, so compare it with the reference. Only with a document: without one,
+        // the difference between two segment starts (what Claude Code re-adds after a compaction,
+        // say) is not clear evidence.
+        base = z.r;
+        dd = dOf(p);
+        dx = z.x === null ? dd : Math.max(0, p.x - dd - z.x) + dd;
+        pos = 0;
+      }
     }
     if (base !== null) {
       const h = R - H - base;
@@ -262,22 +330,45 @@ export function findSteps(ctx, k) {
         const hEff = j < 0 ? h : Math.min(h, tn(ctx[j]) - k * ctx[j].x - H - base);
         if (hEff > bar) {
           const size = hEff - bar;
-          H += size;
           // The whole step is left out of the rate fit once it is clearly a step (twice the bar);
           // in between, the part left out ramps up from nothing, so the fit has no cliff either.
-          F += Math.min(hEff, 2 * size);
-          steps.push({ i, size, segment: seg, pos: hasDoc ? docPos(p, pos) : pos });
+          const fit = Math.min(hEff, 2 * size);
+          H += size;
+          F += fit;
+          const at = hasDoc ? docPos(p, pos) : pos;
+          // the step is tied to history items, so a later /rewind can tell whether it is still
+          // there: the document itself, or else the newest item the request saw
+          const stp = {
+            i, size, fit, segment: seg, pos: at, run: p.hist,
+            anchor: at > 0 ? p.hist.idx[at - 1] : -1,
+            witness: hasDoc ? (at > 0 ? p.hist.idx[at - 1] : -1) : (p.n > 0 ? p.hist.idx[p.n - 1] : -1),
+          };
+          steps.push(stp);
+          segSteps.push(stp);
         }
       }
     }
     level[i] = H;
-    fitLevel[i] = F;
+    fitLevel[i] = F + E;
+    extra[i] = E;
     ref.push(R - H);
     if (ref.length > STEP_REF) ref.shift();
-    if (first) starts.push({ r: R - H, x: p.x, d: dOf(p) });
     prev = i;
   }
-  return { level, fitLevel, steps };
+  return { level, fitLevel, extra, steps, fitted: steps.length > 0 || extra.some((e) => e > 0) };
+}
+
+/** Where a hidden step sits in a history run, or -1 when its content is not in that run (a /rewind dropped it). */
+export function stepPos(stp, run) {
+  if (stp.run === run) return stp.pos;
+  if (!run.pos) {
+    run.pos = new Map();
+    run.idx.forEach((it, j) => run.pos.set(it, j));
+  }
+  if (stp.witness >= 0 && !run.pos.has(stp.witness)) return -1;
+  if (stp.anchor < 0) return 0;
+  const j = run.pos.has(stp.anchor) ? run.pos.get(stp.anchor) : run.pos.get(stp.witness);
+  return j === undefined ? -1 : j + 1;
 }
 
 // Tokenizers. "Claude 4.7 and later models and Claude Mythos Preview use a newer tokenizer ...
@@ -387,16 +478,17 @@ export function attribute(s, opts = {}) {
   // fit k and B, find hidden steps with that k, refit without them, until the fit settles. Running
   // to a settled fit (rather than stopping when the same requests are flagged) keeps the result
   // continuous in the input: a step that grows from nothing moves the fit a little, never at once.
-  let st = findSteps(ctx, cal.k);
-  for (let it = 0; it < 40 && st.steps.length; it++) {
+  const hasShape = s.shapes.size > 0;
+  const stepOpts = { cap: hasShape ? MAX_UNSEEN_WITH_SHAPE : MAX_UNSEEN };
+  let st = findSteps(ctx, cal.k, stepOpts);
+  for (let it = 0; it < 40 && st.fitted; it++) {
     const cal2 = fitOn(st.fitLevel);
     const settled = Math.abs(cal2.k - cal.k) < 1e-9 && Math.abs(cal2.B - cal.B) < 1e-6;
     cal = cal2;
-    st = findSteps(ctx, cal.k);
+    st = findSteps(ctx, cal.k, stepOpts);
     if (settled) break;
   }
   const { k, B } = cal;
-  const hasShape = s.shapes.size > 0;
 
   // pass 2: share out each request
   const perCall = [];
@@ -432,9 +524,11 @@ export function attribute(s, opts = {}) {
     const mi = r.m || 1;
     const S = r.x * k * mi;
     // hidden steps carried by this request, never more than what its visible content leaves over
-    const H = Math.min(st.level[ci] * mi, Math.max(0, T - Math.min(B * mi, T) - S));
+    // the fixed part, plus a document's excess carried from the session's first request
+    const Bi = (B + st.extra[ci]) * mi;
+    const H = Math.min(st.level[ci] * mi, Math.max(0, T - Math.min(Bi, T) - S));
     const Tv = T - H;
-    let b = Math.min(B * mi, Tv);
+    let b = Math.min(Bi, Tv);
     let scale;
     if (S <= 0) {
       b = Tv;
@@ -511,7 +605,9 @@ export function attribute(s, opts = {}) {
     if (left > 0) {
       for (const stp of st.steps) {
         if (stp.segment !== r.segment || stp.i > ci || left <= 0) continue;
-        const at = Math.min(stp.pos, r.n);
+        const sp = stepPos(stp, r.hist);
+        if (sp < 0) continue; // left the context at a /rewind
+        const at = Math.min(sp, r.n);
         place(r.hist, j, at);
         j = Math.max(j, at);
         const amt = Math.min(stp.size * mi, left);
@@ -539,6 +635,7 @@ export function attribute(s, opts = {}) {
       output: c.output,
       shape: c.shape,
       segment: r.segment,
+      rewound: ci > 0 && ctx[ci - 1].segment === r.segment && ctx[ci - 1].hist !== r.hist,
       scale,
       unexplained: unexplained > 1e-9 ? unexplained : 0,
       contextItems: r.fn + r.n,
