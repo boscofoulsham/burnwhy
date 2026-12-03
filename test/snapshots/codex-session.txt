@@ -2,7 +2,7 @@ burnwhy  Codex session 019ad5e2  shop-api  YYYY-MM-DD hh:mm (1m)
 gpt-5-codex · 7 requests
 
 162k tokens: 122k cache read · 0 cache write · 38.7k uncached input · 1.6k output
-by kind: Shell output 43% · File reads 27% · System prompt 15% · Fixed context not in the transcript 13% · Model output (billed as output) 1.0% · Tool call inputs kept in context 0.2%
+by kind: Shell output 43% · File reads 27% · System prompt 15% · Fixed context not in the rollout 13% · Model output (billed as output) 1.0% · Tool call inputs kept in context 0.2%
 
 Where the tokens went   (top 5 of 10 causes)
      cause                                               tokens  share   uncached
@@ -23,4 +23,4 @@ What to change   (largest first)
    2. src/invoice.rs was read 3 times (~12k of file content), costing 44k
       fix: It did not change in between, so the earlier copies were still in context. Tell the agent it already has the file, or read only the lines needed (e.g. `sed -n '100,180p'` instead of `cat`).
 
-Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the transcript at 4.0 chars/token (fitted to this session) and scaled so each request adds up to its reported total.
+Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the rollout at 4.0 chars/token (fitted to this session) and scaled so each request adds up to its reported total.

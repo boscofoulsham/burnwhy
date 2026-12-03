@@ -64,9 +64,11 @@ export function makeItem(s, item) {
     command: item.command ?? null,
     server: item.server ?? null,
     deferred: item.deferred ?? false,
-    // characters that stand for image or document blocks (a fixed placeholder each): their real
-    // size is not in the transcript, so a jump in reported input next to them is likely theirs
-    docChars: Math.max(0, item.docChars | 0),
+    // image and document blocks, counted in tokens, not characters (src/images.js): per pricing
+    // scheme, how many, and how much of it is for images whose size was assumed. A PDF's pages and
+    // an image of unknown size are not fully in the transcript, so a jump in reported input next to
+    // such a block is likely theirs.
+    media: item.media && item.media.n > 0 ? item.media : null,
   });
   return s.items.length - 1;
 }

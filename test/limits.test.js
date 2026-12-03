@@ -38,17 +38,17 @@ test('limits: a document with the only tokenizer switch takes the difference fro
   near(100 * hiddenOf(b.L) / b.g.truth.PDF, 0, 'Sonnet->Opus, 5 pages, true 1.1');
 });
 
-test('limits: image-only PDF in context at a switch: npm test 13% under / 15% over (12% over when it scales)', async () => {
+test('limits: image-only PDF in context at a switch: npm test 12% under / 15% over (11% over when it scales)', async () => {
   const up = await gen({ steps: at({ 10: [{ k: 'pdf', pages: 20, unscaled: true }], 20: [{ k: 'model', model: OPUS48, mult: 1.3 }] }) });
-  near(100 * (npmX(up) - 1), -13, 'to Opus 4.8');
+  near(100 * (npmX(up) - 1), -12, 'to Opus 4.8');
   const down = await gen({ model: OPUS48, mult: 1.3, steps: at({ 10: [{ k: 'pdf', pages: 20, unscaled: true }], 20: [{ k: 'model', model: SONNET46, mult: 1 }] }) });
   near(100 * (npmX(down) - 1), 15, 'to Sonnet 4.6');
   const scaled = await gen({ model: OPUS48, mult: 1.3, steps: at({ 10: [{ k: 'pdf', pages: 20 }], 20: [{ k: 'model', model: SONNET46, mult: 1 }] }) });
-  near(100 * (npmX(scaled) - 1), 12, 'to Sonnet 4.6, PDF scales');
+  near(100 * (npmX(scaled) - 1), 11, 'to Sonnet 4.6, PDF scales');
   for (const r of [up, down, scaled]) assert.equal(r.L.calibration.tokenizerRatio, 1.3);
 });
 
-test('limits: a PDF in the first message and another after a compaction (R4-L3): 43% of the second found, rate unchanged', async () => {
+test('limits: a PDF in the first message and another after a compaction (R4-L3): 44% of the second found, rate unchanged', async () => {
   const both = steps({ at: { 20: [{ k: 'compact' }, { k: 'pdf', pages: 20 }] } });
   both.splice(1, 0, { k: 'pdf', pages: 30 });
   const first = steps({ at: { 20: [{ k: 'compact' }] } });
@@ -56,7 +56,7 @@ test('limits: a PDF in the first message and another after a compaction (R4-L3):
   const b = await gen({ steps: both });
   const f = await gen({ steps: first });
   const second = b.g.truth.PDF - f.g.truth.PDF;
-  near(100 * byLabel(b.L, /Content the transcript does not show/) / second, 43, 'second PDF found');
+  near(100 * byLabel(b.L, /Content the transcript does not show/) / second, 44, 'second PDF found');
   const none = await gen({ steps: steps() });
   assert.ok(Math.abs(b.L.calibration.k / none.L.calibration.k - 1) < 0.005, `k ${b.L.calibration.k} vs ${none.L.calibration.k}`);
 });
@@ -64,7 +64,7 @@ test('limits: a PDF in the first message and another after a compaction (R4-L3):
 test('limits: a PDF that arrives with a large tool output (R6-M1): found share, rate, over-charge and the note', async () => {
   const none = await gen({ steps: steps() });
   const logN = (chars) => ({ k: 'tool', name: 'Bash', input: { command: 'cat build.log' }, chars, dens: 0.28, label: 'build.log' });
-  const want = [[40000, 10, 26, 21], [60000, 10, 0, 26], [60000, 20, 47, 27], [90000, 20, 23, 34]];
+  const want = [[40000, 10, 28, 21], [60000, 10, 0, 26], [60000, 20, 48, 27], [90000, 20, 24, 34]];
   for (const [chars, pages, pct, npm] of want) {
     const r = await gen({ steps: at({ 14: [logN(chars), { k: 'pdf', pages }] }) });
     const what = `${chars / 1000}k log, ${pages} pages`;

@@ -9,7 +9,9 @@
 //               + every item since the last compaction, in order.
 //   2. Each item's size is estimated from its characters at k tokens/char. k and an unseen fixed
 //      baseline B are fitted per session by least squares on (context chars, reported input), so
-//      the estimate is calibrated against the API's own counts.
+//      the estimate is calibrated against the API's own counts. Image and document blocks are
+//      counted in tokens from their pixel size (src/images.js), not in characters: their estimate is
+//      taken off the reported input before the fit, so they don't move the text rate.
 //   3. Content the transcript does not show (a PDF's pages, an image's pixels) appears as a step:
 //      one request reports far more input than the content added since the previous request
 //      explains, and the extra stays on every later request until compaction. Such steps are found
@@ -28,6 +30,7 @@
 // in a 200-request session costs ~1.4M input tokens. That "carry" is the main thing this reveals.
 
 import { ratesFor, normaliseModel } from './prices.js';
+import { schemeOf, DEFAULT_IMAGE_TOKENS, MAX_IMAGE_TOKENS } from './images.js';
 
 export const DEFAULT_TOKENS_PER_CHAR = 0.25;
 
@@ -70,12 +73,18 @@ function* replay(s) {
   const fixedRuns = new Map();
   let fixed = null;
   // kept: items a compaction kept from before it (they open the new run)
-  const newHist = () => ({ idx: [], cum: [0], dcum: [0], seen: 0, d: null, forkN: 0, pos: null, kept: null });
+  // dcum: image and document blocks so far; icum: the tokens of those of known size, per pricing
+  // scheme; gcum: images of unknown size; mpos: the positions of the items that have any
+  const newHist = () => ({ idx: [], cum: [0], dcum: [0], icum: { std: [0], high: [0], oai: [0] }, gcum: [0], mpos: [], seen: 0, d: null, forkN: 0, pos: null, kept: null });
   const add = (run, i, kept = false) => {
     if (kept) (run.kept || (run.kept = new Set())).add(i);
+    const md = s.items[i].media;
+    if (md) run.mpos.push(run.idx.length);
     run.idx.push(i);
     run.cum.push(run.cum[run.cum.length - 1] + s.items[i].chars);
-    run.dcum.push(run.dcum[run.dcum.length - 1] + (s.items[i].docChars || 0));
+    run.dcum.push(run.dcum[run.dcum.length - 1] + (md ? md.n : 0));
+    for (const sc of SCHEMES) run.icum[sc].push(run.icum[sc][run.icum[sc].length - 1] + (md ? md[sc] : 0));
+    run.gcum.push(run.gcum[run.gcum.length - 1] + (md ? md.gN : 0));
   };
   let hist = newHist();
   runs.push(hist);
@@ -115,6 +124,13 @@ function* replay(s) {
 }
 
 /** Largest j with cum[j] <= x (cum is non-decreasing, cum[0] = 0). */
+const SCHEMES = ['std', 'high', 'oai'];
+// Images whose size the transcript does not give start as a typical screenshot. With at least this
+// many of them arriving on their own (no other image or document in the same request), the jumps in
+// reported input where they arrive measure their real size: the median jump is added to every such
+// image of the session, within the most one image can cost, and the fit is run again.
+export const GUESS_MIN_JUMPS = 3;
+
 function locate(cum, x, hi) {
   let lo = 0;
   while (lo < hi) {
@@ -160,13 +176,26 @@ export function calibrate(points) {
   if (sxx <= 0) return fallback();
   let k = sxy / sxx;
   let B = my - k * mx;
+  // the rate's standard error, from the scatter of the points about the line (n, and the spread
+  // of context sizes, make it smaller)
+  let se;
   if (B < 0) {
     B = 0;
     k = sy / sx;
+    let ssr = 0, s2 = 0;
+    for (const p of points) {
+      ssr += (p.T - k * p.x) ** 2;
+      s2 += p.x * p.x;
+    }
+    se = Math.sqrt(ssr / (n - 1) / s2);
+  } else {
+    let ssr = 0;
+    for (const p of points) ssr += (p.T - B - k * p.x) ** 2;
+    se = Math.sqrt(ssr / (n - 2) / sxx);
   }
   if (!(k >= 0.1 && k <= 1.0)) return fallback();
   const minT = points.reduce((m, p) => Math.min(m, p.T), Infinity);
-  return { k, B: Math.min(B, minT), method: 'fit' };
+  return { k, B: Math.min(B, minT), method: 'fit', n, se };
 }
 
 // When a request's input is more than HIDDEN_RATIO times what its visible content explains, the
@@ -351,7 +380,7 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
         const nw = startNew.get(seg);
         base = z.r;
         dd = nw.d;
-        dx = z.x === null ? dd : Math.max(0, nw.x - dd - z.x) + dd;
+        dx = z.x === null ? 0 : Math.max(0, nw.x - z.x);
         pos = 0;
       }
     }
@@ -361,8 +390,9 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
       const carried = prev < 0 ? J : H;
       const h = R - carried - base;
       const hasDoc = dd > 0;
+      // (dx is the new text: image and document blocks are not counted in characters)
       const bar = hasDoc
-        ? Math.max(DOC_STEP_MIN, DOC_VISIBLE_RATIO * k * Math.max(0, dx - dd))
+        ? Math.max(DOC_STEP_MIN, DOC_VISIBLE_RATIO * k * Math.max(0, dx))
         : Math.max(STEP_MIN, 0.02 * tn(p), STEP_VISIBLE_RATIO * k * Math.max(0, dx));
       // For the rate fit, a jump next to an image or document is measured against the smallest
       // bar, not one raised by the other new content: the block's real size is unknown, so a
@@ -482,7 +512,9 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
         continue;
       }
       const d = k * (p.x - a.x); // new content, in the previous tokenizer's units (close enough)
-      const r = fam[prev] === 'claude-old' ? p.T / (a.T + d) : a.T / (p.T - d);
+      // images are priced by their pixels, not the tokenizer: compare the rest
+      const Ta = a.T - (a.I || 0), Tp = p.T - (p.I || 0);
+      const r = fam[prev] === 'claude-old' ? Tp / (Ta + d) : Ta / (Tp - d);
       if (Number.isFinite(r) && r > 0) est.push(r);
     }
     prev = i;
@@ -492,6 +524,81 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
   const ref = nNew > nOld ? ratio : 1; // the scale of the tokenizer most requests used
   const m = fam.map((f) => (f === 'claude-new' ? ratio : 1) / (f === 'other' ? 1 : ref));
   return { m, ratio, measured: est.length, skipped, skippedDoc };
+}
+
+/** The pricing scheme most requests used (for reporting). */
+function mainScheme(ctx) {
+  const n = { std: 0, high: 0, oai: 0 };
+  for (const p of ctx) if (!p.side) n[p.sc]++;
+  return Object.keys(n).sort((a, b) => n[b] - n[a])[0];
+}
+
+/**
+ * Per pricing scheme, how far each image of unknown size was off its current estimate: the jump in
+ * reported input (less what the rate explains of the other new content) at a request where such
+ * images arrived and no other image or document did, per image. Only requests that follow another
+ * request in the same stretch of history, on the same scheme and tokenizer, are measured.
+ */
+export function imageJumps(ctx, k) {
+  const out = { std: [], high: [], oai: [] };
+  for (let i = 0, prev = -1; i < ctx.length; i++) {
+    const p = ctx[i];
+    if (p.side || !(p.T > 0)) continue;
+    const a = prev >= 0 ? ctx[prev] : null;
+    prev = i;
+    if (!a || a.hist !== p.hist || a.segment !== p.segment || a.sc !== p.sc || a.m !== p.m) continue;
+    const ng = p.g - a.g;
+    if (!(ng > 0) || p.d - a.d !== ng) continue;
+    const h = (p.Tn - k * p.x - (a.Tn - k * a.x)) * (p.m || 1);
+    out[p.sc].push(h / ng);
+  }
+  return out;
+}
+
+// The rate note: a fitted rate this far from the rate on the requests with no image or document in
+// context, measured on at least RATE_NOTE_MIN increments of document-free content and at least
+// RATE_NOTE_Z standard errors away (see rateShiftOf).
+export const RATE_SHIFT_NOTE = 0.1;
+export const RATE_NOTE_MIN = 15;
+export const RATE_NOTE_Z = 3;
+
+/**
+ * Whether the fitted rate k is meaningfully far from the document-free rate kc. Different content
+ * has different densities (code, logs, JSON, prose), so a rate fitted on a few requests can be well
+ * off the session's even when nothing is hidden. Each increment of context between two requests
+ * (with no image, document or hidden step arriving) is one sample of density: the spread of those
+ * samples, weighted by size, gives each rate's standard error, and the shift counts only when it
+ * is several of those away, measured on enough document-free increments.
+ */
+export function rateShiftOf(ctx, st, k, kc) {
+  const grp = [{ dx: 0, dt: 0, list: [] }, { dx: 0, dt: 0, list: [] }];
+  for (let i = 0, prev = -1; i < ctx.length; i++) {
+    const p = ctx[i];
+    if (p.side || !(p.T > 0)) continue;
+    const a = prev >= 0 ? ctx[prev] : null;
+    const ai = prev;
+    prev = i;
+    if (!a || a.hist !== p.hist || a.segment !== p.segment || a.m !== p.m || p.d !== a.d) continue;
+    if (st.level[i] !== st.level[ai] || st.fitLevel[i] !== st.fitLevel[ai]) continue;
+    const dx = p.x - a.x;
+    if (!(dx > 0)) continue;
+    const g = grp[p.d > 0 ? 1 : 0];
+    const dt = p.Tn - a.Tn;
+    g.dx += dx;
+    g.dt += dt;
+    g.list.push([dx, dt]);
+  }
+  const se = (g) => {
+    if (g.list.length < 2 || !(g.dx > 0)) return 0;
+    const m = g.dt / g.dx;
+    let v = 0;
+    for (const [dx, dt] of g.list) v += (dt - m * dx) ** 2;
+    return Math.sqrt(v) / g.dx;
+  };
+  const sd = Math.sqrt(se(grp[0]) ** 2 + se(grp[1]) ** 2) / kc;
+  const shift = k / kc - 1;
+  const n = grp[0].list.length;
+  return { se: sd, n, note: n >= RATE_NOTE_MIN && Math.abs(shift) >= RATE_SHIFT_NOTE && Math.abs(shift) >= RATE_NOTE_Z * sd };
 }
 
 /**
@@ -518,6 +625,9 @@ export function attribute(s, opts = {}) {
   // content that jumped in like hidden content (left out of the rate fit) but could not be told
   // apart from visible content, so it was spread over the visible causes
   let spread = 0, worstSpread = null;
+  // input charged to image and document blocks at their estimated size, and the part of it for
+  // images whose size the transcript did not give (counted as a typical screenshot)
+  let media = 0, guessed = 0;
 
   // pass 1: context size of each request
   const ctx = [];
@@ -527,8 +637,14 @@ export function attribute(s, opts = {}) {
     const c = s.calls[r.c];
     const T = c.fresh + c.write5m + c.write1h + c.read;
     const x = (r.fixed ? r.fixed.cum[r.fn] : 0) + r.hist.cum[r.n];
-    ctx.push({ ...r, x, d: r.hist.dcum[r.n], T, side: c.side || (c.advisor ? 'advisor' : null) });
+    // image and document blocks in context, in tokens on this request's model (src/images.js):
+    // those of known size, and the number of images of unknown size
+    const sc = schemeOf(s.agent, tokenizerOf(c.model));
+    ctx.push({ ...r, x, d: r.hist.dcum[r.n], Ik: r.hist.icum[sc][r.n], g: r.hist.gcum[r.n], sc, T, side: c.side || (c.advisor ? 'advisor' : null) });
   }
+  // tokens per image of unknown size, per scheme, and how many jumps measured it
+  const guess = { ...DEFAULT_IMAGE_TOKENS };
+  const guessJumps = { std: 0, high: 0, oai: 0 };
   const live = (p) => p.T > 0 && !p.side;
   const hasShape = s.shapes.size > 0;
   const stepOpts = { cap: hasShape ? MAX_UNSEEN_WITH_SHAPE : MAX_UNSEEN };
@@ -542,13 +658,20 @@ export function attribute(s, opts = {}) {
     const c = calibrate(pts);
     return c.method === 'fit' ? c : null;
   };
-  let tok = tokenizerScales(ctx, s.calls, fitOn(null).k);
+  let tok, cal, clean, st;
   const applyTok = () => ctx.forEach((p, i) => {
     p.m = tok.m ? tok.m[i] : 1;
-    p.Tn = p.T / p.m;
+    p.Tn = (p.T - p.I) / p.m;
   });
+  const fitAll = () => {
+  for (const p of ctx) {
+    p.I = p.Ik + p.g * guess[p.sc];
+    p.m = undefined;
+    p.Tn = p.T - p.I;
+  }
+  tok = tokenizerScales(ctx, s.calls, fitOn(null).k);
   applyTok();
-  let cal = fitOn(null);
+  cal = fitOn(null);
   if (tok.m) {
     // once more, with the rate fitted in one tokenizer's units (converted to the old tokenizer's)
     const oldAt = ctx.findIndex((p) => tokenizerOf(s.calls[p.c].model) === 'claude-old');
@@ -573,9 +696,9 @@ export function attribute(s, opts = {}) {
   // high, and when the PDF arrives together with a lot of other new content (a large tool output),
   // that rate can put the PDF under the bar: no step is found, nothing is refitted, and the whole
   // session is charged at the inflated rate.
-  const clean = docFreeFit();
+  clean = docFreeFit();
   if (clean) cal = clean;
-  let st = findSteps(ctx, cal.k, stepOpts);
+  st = findSteps(ctx, cal.k, stepOpts);
   for (let it = 0; it < 40; it++) {
     const cal2 = fitOn(st.fitted ? st.fitLevel : null);
     const settled = Math.abs(cal2.k - cal.k) < 1e-9 && Math.abs(cal2.B - cal.B) < 1e-6;
@@ -583,7 +706,26 @@ export function attribute(s, opts = {}) {
     st = findSteps(ctx, cal.k, stepOpts);
     if (settled) break;
   }
+  };
+  fitAll();
+  // Size the images of unknown size from the jumps where they arrive (see GUESS_MIN_JUMPS), and fit
+  // again; a second round takes up what the first one's rate moved.
+  for (let round = 0; round < 3; round++) {
+    const jumps = imageJumps(ctx, cal.k);
+    let moved = false;
+    for (const sc of SCHEMES) {
+      const js = jumps[sc];
+      if (js.length < GUESS_MIN_JUMPS) continue;
+      guessJumps[sc] = js.length;
+      const g = Math.min(MAX_IMAGE_TOKENS[sc], Math.max(1, guess[sc] + median(js)));
+      if (Math.abs(g - guess[sc]) > 0.005 * guess[sc]) moved = true;
+      guess[sc] = g;
+    }
+    if (!moved) break;
+    fitAll();
+  }
   const { k, B } = cal;
+  const shift = clean ? rateShiftOf(ctx, st, k, clean.k) : null;
 
   // pass 2: share out each request
   const perCall = [];
@@ -615,9 +757,10 @@ export function attribute(s, opts = {}) {
       a.carried++;
       continue;
     }
-    // k, B and the hidden levels are in the reference tokenizer's units; mi converts to this request's
+    // k, B and the hidden levels are in the reference tokenizer's units; mi converts to this request's.
+    // Image and document blocks are estimated in tokens and not rescaled by the tokenizer.
     const mi = r.m || 1;
-    const S = r.x * k * mi;
+    const S = r.x * k * mi + r.I;
     // hidden steps carried by this request, never more than what its visible content leaves over
     // the fixed part, plus a document's excess carried from the session's first request
     const Bi = (B + st.extra[ci]) * mi;
@@ -700,23 +843,44 @@ export function attribute(s, opts = {}) {
       place(r.fixed, 0, r.fn);
     }
     if (r.n) touch(r.hist, r.n);
-    // history, with each hidden step at the point in the history where it entered
-    let j = 0, left = H;
+    // history, with each image or document block right after its item's text, and each hidden step
+    // at the point in the history where it entered
+    let j = 0, left = H, mp = 0;
+    const run = r.hist;
+    const upTo = (to) => {
+      for (; mp < run.mpos.length && run.mpos[mp] < to; mp++) {
+        const jm = run.mpos[mp];
+        place(run, j, jm + 1);
+        j = Math.max(j, jm + 1);
+        const it = run.idx[jm];
+        const md = s.items[it].media;
+        const amt = (md[r.sc] + md.gN * guess[r.sc]) * scale;
+        for (const [kind, r0, r1, pr] of regions) {
+          const a = Math.max(pos, r0), z = Math.min(pos + amt, r1);
+          if (z <= a) continue;
+          acc[kind][it] += z - a;
+          acc.cost[it] += (z - a) * pr;
+        }
+        pos += amt;
+        media += amt;
+        guessed += md.gN * guess[r.sc] * scale;
+      }
+      place(run, j, to);
+      j = Math.max(j, to);
+    };
     if (left > 0) {
       for (const stp of st.steps) {
         if (stp.segment !== r.segment || stp.i > ci || left <= 0) continue;
         const sp = stepPos(stp, r.hist);
         if (sp < 0) continue; // left the context at a /rewind
-        const at = Math.min(sp, r.n);
-        place(r.hist, j, at);
-        j = Math.max(j, at);
+        upTo(Math.min(sp, r.n));
         const amt = Math.min(stp.size * mi, left);
         split(pos, pos + amt, hidden);
         pos += amt;
         left -= amt;
       }
     }
-    place(r.hist, j, r.n);
+    upTo(r.n);
     split(pos, T, hidden);
     const unexplained = hidden.read + hidden.write + hidden.fresh + overFixed.read + overFixed.write + overFixed.fresh - hiddenBefore;
     if (b > bSys) overFixed.carried++;
@@ -845,6 +1009,8 @@ export function attribute(s, opts = {}) {
     totals.output += sl.totals.output;
     cost += sl.totals.cost;
     hiddenAll += sl.confidence.hidden;
+    media += sl.confidence.media;
+    guessed += sl.confidence.guessedImages;
     priced += sl.pricing.priced;
     unpriced += sl.pricing.unpriced;
     for (const m of sl.pricing.unpricedModels) unpricedModels.add(m);
@@ -869,7 +1035,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0 },
+    calibration: { ...cal, hasShape, imageGuess: guess, imageGuessJumps: guessJumps, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0 },
     calls: perCall,
     items: acc,
     causes,
@@ -880,6 +1046,12 @@ export function attribute(s, opts = {}) {
       spread, spreadShare: totals.input > 0 ? spread / totals.input : 0, worstSpread,
       // the rate fitted on the requests with no image or document in context, when there are enough
       cleanK: clean ? clean.k : null, rateShift: clean ? k / clean.k - 1 : 0,
+      // how far the two rates could be apart from the content's own mix of densities alone (one
+      // standard error, as a share of the document-free rate), from how many increments
+      rateShiftSE: shift ? shift.se : 0, cleanSteps: shift ? shift.n : 0,
+      rateNote: !!shift && shift.note,
+      media, mediaShare: totals.input > 0 ? media / totals.input : 0,
+      guessedImages: guessed, guessedImageShare: totals.input > 0 ? guessed / totals.input : 0,
     },
     subagents: subs,
     pricing: { enabled: !!prices, priced, unpriced, unpricedModels: [...unpricedModels], path: prices ? prices.path : null, asOf: prices ? prices.asOf : null },

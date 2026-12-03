@@ -1,0 +1,272 @@
+// Images and documents counted in tokens (review round 7: R7-M1), and the rate note's bar and wording
+// end to end (R7-L1, R7-L2). Sessions come from the review's round-7 generator, which tracks each
+// request's true context; images there carry their real token cost.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { imageSize, claudeImageTokens, codexImageTokens, mediaOf, DEFAULT_IMAGE_TOKENS, DOC_TOKENS } from '../src/images.js';
+import { measureContent, parseClaudeSession } from '../src/claude.js';
+import { attribute, RATE_NOTE_MIN } from '../src/attribute.js';
+import { renderSession, sessionJson, makeStyle } from '../src/render.js';
+import { gen7, rng } from './review/round7-gen.js';
+import { tmp, run } from './review/helpers.js';
+
+// ---------------------------------------------------------------- image headers
+
+const png = (w, h) => {
+  const b = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
+  b.writeUInt32BE(13, 8);
+  b.write('IHDR', 12, 'latin1');
+  b.writeUInt32BE(w, 16);
+  b.writeUInt32BE(h, 20);
+  b[24] = 8;
+  b[25] = 6;
+  return b.toString('base64');
+};
+const gif = (w, h) => {
+  const b = Buffer.alloc(13);
+  b.write('GIF89a', 0, 'latin1');
+  b.writeUInt16LE(w, 6);
+  b.writeUInt16LE(h, 8);
+  return b.toString('base64');
+};
+const webp = (kind, w, h) => {
+  const b = Buffer.alloc(40);
+  b.write('RIFF', 0, 'latin1');
+  b.writeUInt32LE(32, 4);
+  b.write('WEBP', 8, 'latin1');
+  b.write(kind, 12, 'latin1');
+  if (kind === 'VP8 ') {
+    b.writeUInt16LE(w, 26);
+    b.writeUInt16LE(h, 28);
+  } else if (kind === 'VP8L') {
+    b[20] = 0x2f;
+    const v = (w - 1) | ((h - 1) << 14);
+    b.writeUInt32LE(v >>> 0, 21);
+  } else {
+    b.writeUIntLE(w - 1, 24, 3);
+    b.writeUIntLE(h - 1, 27, 3);
+  }
+  return b.toString('base64');
+};
+// a JPEG with an APP0 and a 20 kB APP1 (EXIF-like) segment before a progressive frame header
+const jpeg = (w, h) => {
+  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, ...Buffer.from('JFIF\0'), 1, 1, 0, 0, 1, 0, 1, 0, 0]);
+  const exif = Buffer.alloc(20004);
+  exif[0] = 0xff;
+  exif[1] = 0xe1;
+  exif.writeUInt16BE(20002, 2);
+  const sof = Buffer.alloc(19);
+  sof[0] = 0xff;
+  sof[1] = 0xc2;
+  sof.writeUInt16BE(17, 2);
+  sof[4] = 8;
+  sof.writeUInt16BE(h, 5);
+  sof.writeUInt16BE(w, 7);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, exif, sof, Buffer.alloc(64)]).toString('base64');
+};
+
+test('images: pixel size is read from PNG, GIF, WebP and JPEG headers, and not guessed from anything else', () => {
+  assert.deepEqual(imageSize(png(1920, 1080)), { w: 1920, h: 1080 });
+  assert.deepEqual(imageSize(gif(640, 480)), { w: 640, h: 480 });
+  assert.deepEqual(imageSize(webp('VP8 ', 800, 600)), { w: 800, h: 600 });
+  assert.deepEqual(imageSize(webp('VP8L', 1000, 700)), { w: 1000, h: 700 });
+  assert.deepEqual(imageSize(webp('VP8X', 3000, 2000)), { w: 3000, h: 2000 });
+  assert.deepEqual(imageSize(jpeg(4032, 3024)), { w: 4032, h: 3024 });
+  // no size: a bare PNG signature, a file path in place of the data, junk, nothing
+  for (const v of ['iVBORw0KGgo=', '/tmp/claude-screenshot-1.png', 'x'.repeat(400), '', null, undefined, 42]) assert.equal(imageSize(v), null, String(v).slice(0, 20));
+  // a JPEG cut off before its frame header
+  assert.equal(imageSize(jpeg(800, 600).slice(0, 2000)), null);
+});
+
+test('images: token cost follows the published table on both Claude tiers, and the Codex sizing', () => {
+  // https://platform.claude.com/docs/en/build-with-claude/vision, cost table (checked 3 Dec 2026)
+  const table = [[200, 200, 64, 64], [1000, 1000, 1296, 1296], [1092, 1092, 1521, 1521], [1920, 1080, 1560, 2691], [2000, 1500, 1564, 3888], [3840, 2160, 1560, 4784]];
+  for (const [w, h, std, high] of table) {
+    assert.equal(claudeImageTokens(w, h, 'standard'), std, `${w}x${h} standard`);
+    assert.equal(claudeImageTokens(w, h, 'high'), high, `${w}x${h} high`);
+    assert.equal(claudeImageTokens(h, w, 'high'), high, `${h}x${w} high (portrait)`);
+  }
+  // never more than the tier's cap, whatever the shape
+  for (const [w, h] of [[8000, 100], [100, 8000], [5000, 5000], [1568, 1568]]) {
+    assert.ok(claudeImageTokens(w, h, 'standard') <= 1568);
+    assert.ok(claudeImageTokens(w, h, 'high') <= 4784);
+  }
+  assert.equal(codexImageTokens(1280, 720), 1104); // 40 x 23 patches x 1.2
+  assert.ok(codexImageTokens(8000, 8000) <= Math.ceil(6144 * 1.2));
+  assert.deepEqual(DEFAULT_IMAGE_TOKENS, { std: 1196, high: 1196, oai: 1104 });
+});
+
+test('images: content blocks carry their token cost per scheme, outside the characters', () => {
+  const m = measureContent([{ type: 'text', text: 'abcd' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png(1920, 1080) } }]);
+  assert.equal(m.chars, 4);
+  assert.deepEqual(m.media, { n: 1, gN: 0, std: 1560, high: 2691, oai: codexImageTokens(1920, 1080) });
+  // Claude in Chrome has written a file path where the data should be: size unknown
+  const u = measureContent([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: '/tmp/shot.png' } }]);
+  assert.deepEqual(u.media, { n: 1, gN: 1, std: 0, high: 0, oai: 0 });
+  const d = measureContent([{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0xLjcK' } }]);
+  assert.deepEqual(d.media, { n: 1, gN: 0, std: DOC_TOKENS, high: DOC_TOKENS, oai: DOC_TOKENS });
+  // Codex keeps images as data URLs
+  assert.equal(mediaOf({ type: 'input_image', image_url: `data:image/png;base64,${png(1280, 720)}` }).oai, 1104);
+  assert.equal(mediaOf({ type: 'input_image', image_url: 'data:image/png;base64,iVBORw0KGgo=' }).guessed, true);
+});
+
+// ---------------------------------------------------------------- whole sessions
+
+const SHOT = 'MCP output: playwright browser_take_screenshot';
+const SNAP = 'MCP output: playwright browser_snapshot';
+const CLICK = 'MCP output: playwright browser_click';
+const byLabel = (L, label) => L.causes.filter((c) => c.label === label).reduce((a, c) => a + c.exact, 0);
+const hiddenOf = (L) => L.causes.filter((c) => c.cat === 'hidden').reduce((a, c) => a + c.exact, 0);
+const footer = (L) => renderSession(L, [], { top: 10, fixes: 0, big: 5000 }, makeStyle(false));
+
+/** The R7-M1 browser session: 12 turns of screenshot, click, screenshot, snapshot, click, screenshot. */
+function browser(seed, shotTok, { clean = 0 } = {}) {
+  const r = rng(seed);
+  const steps = [];
+  for (let c = 0; c < clean; c++) steps.push({ k: 'tool', name: 'Bash', input: { command: 'npm run lint' }, chars: Math.round(500 + 6000 * r()), dens: 0.3, label: 'Shell: npm run lint' });
+  let n = 0;
+  for (let t = 0; t < 12; t++) {
+    steps.push({ k: 'prompt', chars: 300 });
+    for (let j = 0; j < 6; j++) {
+      if (j % 2 === 0) steps.push({ k: 'tool', name: 'mcp__playwright__browser_take_screenshot', input: { type: 'png' }, chars: 60, dens: 0.3, label: SHOT, imgs: [shotTok(n++, r)] });
+      else if (j === 3) steps.push({ k: 'tool', name: 'mcp__playwright__browser_snapshot', input: {}, chars: Math.round(3000 + 9000 * r()), dens: 0.3 + 0.08 * r(), label: SNAP });
+      else steps.push({ k: 'tool', name: 'mcp__playwright__browser_click', input: { ref: 'e12' }, chars: Math.round(200 + 800 * r()), dens: 0.32, label: CLICK });
+    }
+    steps.push({ k: 'end', chars: 400 });
+  }
+  return steps;
+}
+
+async function gen(steps, { model = 'claude-sonnet-4-6', sizes = null } = {}) {
+  const base = tmp('bw-img-');
+  const home = join(base, 'home');
+  const cwd = join(base, 'app');
+  mkdirSync(cwd, { recursive: true });
+  const g = gen7({ home, cwd, steps, model });
+  if (sizes) {
+    // put real PNG headers in the generator's image blocks, in file order
+    let i = 0;
+    writeFileSync(g.file, readFileSync(g.file, 'utf8').replace(/iVBORw0KGgo=/g, () => png(...sizes[i++])));
+    assert.equal(i, sizes.length);
+  }
+  const s = await parseClaudeSession(g.file);
+  const L = attribute(s);
+  assert.equal(L.totals.all, g.total, 'totals stay exact');
+  return { g, s, L, home, cwd };
+}
+
+test('images of known size are charged their published cost on each tier, and text causes stay near their own', async () => {
+  // 36 screenshots of 1920x1080 and 2880x1800 (a Retina capture), alternating
+  const dims = (n) => (n % 2 ? [2880, 1800] : [1920, 1080]);
+  for (const [model, tier] of [['claude-opus-4-8', 'high'], ['claude-sonnet-4-6', 'standard']]) {
+    const sizes = [];
+    const steps = browser(1, (n) => {
+      sizes.push(dims(n));
+      return claudeImageTokens(...dims(n), tier);
+    });
+    const { g, L } = await gen(steps, { model, sizes });
+    for (const label of [SNAP, CLICK]) {
+      const x = byLabel(L, label) / g.truth[label];
+      assert.ok(x > 0.9 && x < 1.1, `${model}: ${label} charged ${x.toFixed(3)}x`);
+    }
+    const shots = byLabel(L, SHOT) / (g.truth[SHOT] + g.truth.docs);
+    assert.ok(shots > 0.9 && shots < 1.1, `${model}: screenshots charged ${shots.toFixed(3)}x`);
+    assert.equal(L.confidence.guessedImageShare, 0);
+    assert.ok(L.confidence.mediaShare > 0.25, `${model}: images ${L.confidence.mediaShare}`);
+    assert.ok(hiddenOf(L) / L.totals.input < 0.005, `${model}: nothing hidden`);
+    assert.doesNotMatch(footer(L), /Low confidence/);
+    assert.match(footer(L), /images and PDFs are counted in tokens/);
+  }
+});
+
+test('images of unknown size are sized from the jumps where they arrive, and the report says so', async () => {
+  // Opus 4.8 high-resolution captures of 3.2-4.8k tokens, with no pixel size in the data: they start
+  // as 1280x720 screenshots (~1.2k) and are measured from the session's own jumps
+  for (let seed = 1; seed <= 2; seed++) {
+    const { g, L } = await gen(browser(seed, (n, r) => Math.round(3200 + 1600 * r())), { model: 'claude-opus-4-8' });
+    for (const label of [SNAP, CLICK]) {
+      const x = byLabel(L, label) / g.truth[label];
+      assert.ok(x > 0.85 && x < 1.15, `seed ${seed}: ${label} charged ${x.toFixed(3)}x`);
+    }
+    const c = L.calibration;
+    assert.equal(c.imageScheme, 'high');
+    assert.ok(c.imageGuessJumps.high >= 30, `${c.imageGuessJumps.high} jumps`);
+    assert.ok(c.imageGuess.high > 3600 && c.imageGuess.high < 4400, `sized at ${c.imageGuess.high}`);
+    assert.ok(L.confidence.guessedImageShare >= 0.1);
+    const text = footer(L);
+    assert.match(text, /Low confidence: [\d.]+% of input is images whose size the transcript does not give/);
+    assert.match(text, /sized from the jumps in reported input where \d+ of them arrived: ~[\d.]+k tokens each/);
+    const j = sessionJson(L, []).confidence;
+    assert.equal(j.lowConfidence, true);
+    assert.ok(j.imagesOfUnknownSizeShare >= 0.1 && j.imageShare >= j.imagesOfUnknownSizeShare);
+  }
+  // one or two such images are too few to measure: they stay at the default size
+  const few = await gen([{ k: 'prompt', chars: 300, imgs: [2400] }, ...browser(1, () => 1196).filter((x) => !x.imgs).slice(0, 30), { k: 'prompt', chars: 300, imgs: [2400] }, { k: 'end', chars: 300 }]);
+  assert.equal(few.L.calibration.imageGuessJumps.std, 0);
+  assert.equal(few.L.calibration.imageGuess.std, DEFAULT_IMAGE_TOKENS.std);
+});
+
+// ---------------------------------------------------------------- the rate note, end to end (R7-L2)
+
+/**
+ * A clean start of `nEarly` shell outputs at density `early`, then a pasted 1280x720 screenshot
+ * (its size in the data), then `nLate` outputs at density `late` (CJK text or minified JSON is
+ * denser than English prose; nothing is hidden).
+ */
+function shift(seed, { early, late, nEarly = 24, nLate = 40 }) {
+  const r = rng(seed);
+  const steps = [{ k: 'prompt', chars: 400 }];
+  const tool = (dens, cmd) => ({ k: 'tool', name: 'Bash', input: { command: cmd }, chars: Math.round(1500 + 5000 * r()), dens: dens * (0.92 + 0.16 * r()), label: `Shell: ${cmd}` });
+  const block = (n, dens, cmd) => {
+    for (let i = 0; i < n; i++) {
+      steps.push(tool(dens, cmd));
+      if (i % 6 === 5) steps.push({ k: 'end', chars: 300 }, { k: 'prompt', chars: 300 });
+    }
+    steps.push({ k: 'end', chars: 300 });
+  };
+  block(nEarly, early, 'npm run docs');
+  steps.push({ k: 'prompt', chars: 200, imgs: [claudeImageTokens(1280, 720)] });
+  block(nLate, late, 'npm run export');
+  return gen(steps, { sizes: [[1280, 720]] });
+}
+
+test('the rate note fires end to end when the rate moves after the first image, in either direction', async () => {
+  for (const [early, late, word] of [[0.22, 0.45, 'denser'], [0.42, 0.21, 'less dense']]) {
+    const { L, home, cwd } = await shift(1, { early, late });
+    const cf = L.confidence;
+    // the session was refitted on every request: no step was found, so the old loop would have
+    // stopped at the document-free rate
+    assert.equal(L.calibration.steps, 0);
+    assert.ok(Math.abs(cf.rateShift) > 0.15, `shift ${cf.rateShift}`);
+    assert.equal(Math.sign(cf.rateShift), early < late ? 1 : -1);
+    assert.ok(cf.cleanSteps >= RATE_NOTE_MIN, `${cf.cleanSteps} increments`);
+    assert.equal(cf.rateNote, true);
+    const r = run([], { home, cwd });
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /Low confidence in the fitted rate: [\d.]+ chars\/token, against [\d.]+ on the requests before any PDF or image was in context/);
+    assert.match(r.out, new RegExp(`may be ${word} than the content before it`));
+    const j = JSON.parse(run(['--json'], { home, cwd }).out).confidence;
+    assert.equal(j.rateLowConfidence, true);
+    assert.equal(j.lowConfidence, true);
+    assert.ok(Math.abs(j.rateShift) > 0.15 && j.rateShiftStdError > 0);
+  }
+});
+
+test('the rate note stays quiet end to end on a clean session, and on too few document-free requests', async () => {
+  // the same density on both sides of the image
+  const same = await shift(1, { early: 0.28, late: 0.3 });
+  assert.equal(same.L.confidence.rateNote, false);
+  const r = run([], { home: same.home, cwd: same.cwd });
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.out, /Low confidence/);
+  assert.equal(JSON.parse(run(['--json'], { home: same.home, cwd: same.cwd }).out).confidence.lowConfidence, false);
+  // a real density change, but measured on too few document-free requests to tell it from the mix
+  const few = await shift(1, { early: 0.22, late: 0.45, nEarly: 8 });
+  assert.ok(Math.abs(few.L.confidence.rateShift) > 0.1, `shift ${few.L.confidence.rateShift}`);
+  assert.ok(few.L.confidence.cleanSteps < RATE_NOTE_MIN);
+  assert.equal(few.L.confidence.rateNote, false);
+  assert.doesNotMatch(run([], { home: few.home, cwd: few.cwd }).out, /Low confidence in the fitted rate/);
+});

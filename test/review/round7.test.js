@@ -48,7 +48,11 @@ function measure(L, truth) {
   const notes = [];
   if (cf.hiddenShare >= 0.05) notes.push('hidden');
   if (cf.spreadShare >= 0.05) notes.push('spread');
-  if (cf.cleanK && Math.abs(cf.rateShift) >= 0.1) notes.push('rate');
+  // builder, R7-L1: the rate note's bar (a minimum of document-free increments and a shift several
+  // standard errors wide) is decided in attribute() as confidence.rateNote
+  if (cf.rateNote) notes.push('rate');
+  // builder, R7-M1: images whose size the transcript does not give, as a share of input
+  if (cf.guessedImageShare >= 0.1) notes.push('images');
   return { est, textErr: err / tot, notes, k: L.calibration.k, cleanK: cf.cleanK, ratio: (g) => est[g] / truth[g] };
 }
 
@@ -89,7 +93,9 @@ test('round7: ten realistic sessions: exact totals, compactions and rewinds coun
   const want = {
     plain: { notes: [] },
     shots46: { notes: [] },
-    browser48: { notes: [] },
+    // builder, R7-M1: the generator's image data has no pixel size, so the screenshots (3.2-4.8k
+    // tokens each) are sized from the session's own jumps and the image note says so
+    browser48: { notes: ['images'] },
     pdfKeepRewind: { notes: ['hidden'], rewinds: 1, compactions: 1 },
     pdfWithLog: { notes: ['spread'], compactions: 1 },
     longSmall: { notes: [], rewinds: 2, compactions: 3 },
@@ -175,7 +181,9 @@ test('round7: rewinds above compactions whose earlier compaction kept a tail (cl
 // with 1280x720 screenshots (~1,229 tokens each), screenshots were charged ~1.5x their cost, every
 // text cause 0.64-0.76x, the fitted rate was ~25% low, and no note appeared (the first screenshot
 // came before five requests without one, so there is no document-free rate to compare with).
-test('round7: a screenshot-heavy session on Opus 4.8 charges text causes near their cost, or says it cannot', { todo: 'R7-M1' }, async () => {
+// Builder: fixed. Images are counted in tokens (src/images.js) and kept out of the rate fit; these
+// have no readable size, so they are sized from the jumps where they arrive. Snapshots: 0.95-0.97x.
+test('round7: a screenshot-heavy session on Opus 4.8 charges text causes near their cost, or says it cannot', async () => {
   for (let seed = 1; seed <= 3; seed++) {
     const r = rng(seed);
     const steps = [];
@@ -199,7 +207,10 @@ test('round7: a screenshot-heavy session on Opus 4.8 charges text causes near th
 // nothing hidden; attribution identical to the round-6 code) it was 10-15% off the session's rate
 // in 4 of 60 seeds, and the rate note fired: "Content the transcript does not show may have moved
 // it, and every share with it."
-test('round7: a clean session with a screenshot in its first turns gets no rate note', { todo: 'R7-L1' }, async () => {
+// Builder: fixed. The note needs 15 document-free increments and a shift 3 standard errors wide
+// (from the spread of the increments' densities); these seeds have 8-12 increments and are
+// 1.8-3.4 standard errors off. 0 of 60 seeds fire now.
+test('round7: a clean session with a screenshot in its first turns gets no rate note', async () => {
   for (const seed of [14, 36, 44, 51]) {
     const { m } = await run('shots46', seed);
     assert.ok(m.textErr < 0.13, `seed ${seed}: text off by ${m.textErr}`);

@@ -39,6 +39,7 @@ import { readdirSync, statSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { readJsonl, readFirstObject } from './jsonl.js';
+import { mediaOf, addMedia } from './images.js';
 import { newSession, touchTime, pushItem, makeItem, nn, shortPath, commandLabel, shellReadPath, mcpServerOf, clean } from './session.js';
 
 export function codexHome(env = process.env) {
@@ -109,13 +110,13 @@ export async function codexSessionMeta(path) {
   return metaInfo(first && first.type === 'session_meta' ? first.payload : null);
 }
 
-const IMAGE_CHARS = 6400; // same placeholder as the Claude reader (src/claude.js)
-
-function imageChars(content) {
-  if (!Array.isArray(content)) return 0;
-  let n = 0;
-  for (const c of content) if (c && (c.type === 'input_image' || c.type === 'image')) n += IMAGE_CHARS;
-  return n;
+// images are counted in tokens from their pixel size, outside the characters (src/images.js);
+// Codex keeps them in the rollout as data URLs (input_image.image_url)
+function mediaIn(content) {
+  if (!Array.isArray(content)) return null;
+  let m = null;
+  for (const c of content) if (c && (c.type === 'input_image' || c.type === 'image')) m = addMedia(m, mediaOf(c));
+  return m;
 }
 
 function textChars(content) {
@@ -126,7 +127,6 @@ function textChars(content) {
     if (!c) continue;
     if (typeof c === 'string') n += c.length;
     else if (typeof c.text === 'string') n += c.text.length;
-    else if (c.type === 'input_image' || c.type === 'image') n += IMAGE_CHARS;
   }
   return n;
 }
@@ -309,7 +309,7 @@ export async function parseCodexSession(path, opts = {}) {
     switch (p.type) {
       case 'message': {
         const chars = textChars(p.content);
-        const docChars = imageChars(p.content);
+        const media = mediaIn(p.content);
         if (p.role === 'assistant') {
           markOutput();
           pushItem(s, { cat: 'reply', group: 'replies', label: 'Model replies and thinking kept in context', chars, ts });
@@ -320,7 +320,7 @@ export async function parseCodexSession(path, opts = {}) {
             pushItem(s, { cat: 'instructions', group: agentsMd ? 'AGENTS.md' : 'reminders', label: agentsMd ? 'AGENTS.md and other instruction files' : 'System reminders and injected context', chars, ts });
           } else {
             s.timeline.push({ t: 'prompt', ts });
-            pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages (text, images, pastes)', chars, docChars, ts });
+            pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages (text, images, pastes)', chars, media, ts });
           }
         }
         return;
@@ -356,7 +356,7 @@ export async function parseCodexSession(path, opts = {}) {
         const call = calls.get(p.call_id) || { name: p.name || '(unknown tool)', args: {} };
         const out = p.output;
         let chars = typeof out === 'string' ? out.length : Array.isArray(out) ? textChars(out) : out ? JSON.stringify(out).length : 0;
-        const docChars = imageChars(out);
+        const media = mediaIn(out);
         const name = call.name;
         const cmd = call.args.command ?? call.args.cmd ?? null;
         const mcp = mcpServerOf(name) || (p.type === 'mcp_tool_call_output' ? { server: String(p.server || name).split('__')[0], tool: name } : null);
@@ -364,15 +364,15 @@ export async function parseCodexSession(path, opts = {}) {
           const rp = shellReadPath(cmd);
           if (rp) {
             const path = shortPath(rp, s.cwd);
-            pushItem(s, { cat: 'read', group: path, label: `Read ${path}`, chars, docChars, ts, tool: name, path });
+            pushItem(s, { cat: 'read', group: path, label: `Read ${path}`, chars, media, ts, tool: name, path });
           } else {
             const lbl = commandLabel(cmd);
-            pushItem(s, { cat: 'shell', group: lbl, label: `Shell: ${lbl}`, chars, docChars, ts, tool: name, command: Array.isArray(cmd) ? cmd.join(' ') : String(cmd) });
+            pushItem(s, { cat: 'shell', group: lbl, label: `Shell: ${lbl}`, chars, media, ts, tool: name, command: Array.isArray(cmd) ? cmd.join(' ') : String(cmd) });
           }
         } else if (mcp) {
-          pushItem(s, { cat: 'mcp_out', group: `${mcp.server}:${mcp.tool}`, label: `MCP output: ${mcp.server} ${mcp.tool}`, chars, docChars, ts, tool: name, server: mcp.server });
+          pushItem(s, { cat: 'mcp_out', group: `${mcp.server}:${mcp.tool}`, label: `MCP output: ${mcp.server} ${mcp.tool}`, chars, media, ts, tool: name, server: mcp.server });
         } else {
-          pushItem(s, { cat: 'other_tool', group: name, label: `Tool output: ${name}`, chars, docChars, ts, tool: name });
+          pushItem(s, { cat: 'other_tool', group: name, label: `Tool output: ${name}`, chars, media, ts, tool: name });
         }
         return;
       }

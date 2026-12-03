@@ -43,16 +43,18 @@ test('round4: README Limits PDF numbers reproduce on the review\'s test session'
     const { g, L } = await gen({ steps: at(o) });
     return 100 * hiddenOf(L) / g.truth.PDF;
   };
-  const want = { 2: 0, 5: 49, 10: 75, 15: 83, 20: 87, 30: 92 };
+  // builder, after R7-M1: a document block now counts as 1,568 tokens (one page image) instead of
+  // 6,400 characters at the fitted rate (~1.9k tokens here), so a little more of each PDF is found
+  const want = { 2: 0, 5: 53, 10: 76, 15: 84, 20: 88, 30: 92 };
   for (const [pages, pct] of Object.entries(want)) {
     const f = await found({ 14: [{ k: 'pdf', pages: Number(pages) }] });
     assert.ok(Math.abs(f - pct) <= 1, `${pages} pages: README ${pct}%, measured ${f.toFixed(1)}%`);
   }
   const cases = [
-    ['two PDFs on consecutive requests', { 14: [{ k: 'pdf', pages: 15 }], 15: [{ k: 'pdf', pages: 10 }] }, 84],
-    ['two in one message', { 14: [{ k: 'pdf', pages: 12, count: 2 }] }, 85],
-    ['two 10 requests apart', { 14: [{ k: 'pdf', pages: 15 }], 24: [{ k: 'pdf', pages: 15 }] }, 86],
-    ['20 pages first after a compaction', { 20: [{ k: 'compact' }, { k: 'pdf', pages: 20 }] }, 92],
+    ['two PDFs on consecutive requests', { 14: [{ k: 'pdf', pages: 15 }], 15: [{ k: 'pdf', pages: 10 }] }, 85],
+    ['two in one message', { 14: [{ k: 'pdf', pages: 12, count: 2 }] }, 87],
+    ['two 10 requests apart', { 14: [{ k: 'pdf', pages: 15 }], 24: [{ k: 'pdf', pages: 15 }] }, 87],
+    ['20 pages first after a compaction', { 20: [{ k: 'compact' }, { k: 'pdf', pages: 20 }] }, 93],
   ];
   for (const [name, o, pct] of cases) {
     const f = await found(o);

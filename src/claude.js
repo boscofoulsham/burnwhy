@@ -42,6 +42,7 @@ import { readdirSync, statSync, existsSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { readJsonl } from './jsonl.js';
+import { mediaOf, addMedia } from './images.js';
 import {
   newSession, touchTime, pushItem, makeItem, pushCall, nn, shortPath,
   commandLabel, shellReadPath, mcpServerOf, clean,
@@ -138,11 +139,11 @@ export function peekClaudeCwd(path) {
 
 // ---------- content sizing ----------
 
-// An image or document block's token cost depends on its pixel size or page count, which the
-// transcript does not give us. Anthropic's vision docs put a ~1.15 megapixel image at ~1,600
-// tokens; we count every image or document block as that, expressed in characters at the default
-// 4 chars/token. A many-page PDF costs far more: the excess shows up as "not visible" content.
-export const IMAGE_CHARS = 6400;
+// An image or document block's cost depends on its pixel size or page count, not its characters.
+// Such blocks are counted in tokens (src/images.js), outside the characters measured here: from the
+// image's pixel size when its base64 data gives one, else as a typical screenshot; a PDF as one page
+// image, with the rest of it found as a jump in reported input. Claude Code keeps the image data in
+// the transcript (https://claudeissues.com/issue/67313: tool-result images are even written twice).
 
 // Sizes are computed with an explicit stack, not recursion: a hostile or corrupt transcript can
 // nest tool results thousands of levels deep, which would overflow the call stack.
@@ -157,7 +158,7 @@ export function contentChars(content) {
  * tools it loads by tool search (tool_reference blocks).
  */
 export function measureContent(content) {
-  let total = 0, docChars = 0;
+  let total = 0, media = null;
   const toolRefs = [];
   const stack = [content, 0];
   while (stack.length) {
@@ -179,8 +180,7 @@ export function measureContent(content) {
         break;
       case 'image':
       case 'document':
-        total += IMAGE_CHARS;
-        docChars += IMAGE_CHARS;
+        media = addMedia(media, mediaOf(v, v.type));
         break;
       case 'thinking':
         total += typeof v.thinking === 'string' ? v.thinking.length : 0;
@@ -205,7 +205,7 @@ export function measureContent(content) {
         total += safeLen(v);
     }
   }
-  return { chars: total, docChars, toolRefs };
+  return { chars: total, media, toolRefs };
 }
 
 export function blockChars(b) {
@@ -709,7 +709,8 @@ class ClaudeParser {
     if (!msg) return;
     const content = msg.content;
     if (o.isCompactSummary) {
-      pushItem(s, { cat: 'compact_summary', group: 'summary', label: 'Compaction summaries', chars: contentChars(content), ts });
+      const m = measureContent(content);
+      pushItem(s, { cat: 'compact_summary', group: 'summary', label: 'Compaction summaries', chars: m.chars, media: m.media, ts });
       return;
     }
     if (typeof content === 'string') {
@@ -723,7 +724,7 @@ class ClaudeParser {
       else if (b.type === 'text') this.userText(b.text || '', o, ts);
       else {
         const m = measureContent(b);
-        pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages (text, images, pastes)', chars: m.chars, docChars: m.docChars, ts });
+        pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages (text, images, pastes)', chars: m.chars, media: m.media, ts });
       }
     }
   }
@@ -748,7 +749,7 @@ class ClaudeParser {
     const m = measureContent(b.content);
     const chars = m.chars;
     const mcp = mcpServerOf(name);
-    const base = { chars, docChars: m.docChars, ts, tool: name };
+    const base = { chars, media: m.media, ts, tool: name };
     if (name === 'Read' || name === 'NotebookRead') {
       const p = shortPath(input.file_path || input.notebook_path || '(file)', s.cwd);
       pushItem(s, { ...base, cat: 'read', group: p, label: `Read ${p}`, path: p });

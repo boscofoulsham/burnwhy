@@ -62,10 +62,15 @@ test('fit: the note names a fitted rate far from the rate on requests with no PD
   const r = await gen(steps5({ at: { 14: [pdf(20)] } }));
   assert.ok(Math.abs(r.L.confidence.rateShift) < 0.02, `shift ${r.L.confidence.rateShift}`);
   assert.doesNotMatch(footer(r.L), /Low confidence in the fitted rate/);
-  // the same ledger with the clean rate 20% lower than the fitted one
-  const L = { ...r.L, confidence: { ...r.L.confidence, cleanK: r.L.calibration.k / 1.2, rateShift: 0.2 } };
-  assert.match(footer(L), /Low confidence in the fitted rate: [\d.]+ chars\/token, against [\d.]+ on the requests with no PDF or image in context/);
+  // the same ledger with the clean rate 20% lower than the fitted one, and the shift significant
+  const L = { ...r.L, confidence: { ...r.L.confidence, cleanK: r.L.calibration.k / 1.2, rateShift: 0.2, rateNote: true } };
+  assert.match(footer(L), /Low confidence in the fitted rate: [\d.]+ chars\/token, against [\d.]+ on the requests before any PDF or image was in context/);
+  assert.match(footer(L), /may be denser than the content before it .* or something the transcript does not show may have moved the rate/);
   assert.equal(sessionJson(L, []).confidence.lowConfidence, true);
+  // a shift as large that is not significant (too few document-free increments) gets no note
+  const Q = { ...r.L, confidence: { ...L.confidence, rateNote: false } };
+  assert.doesNotMatch(footer(Q), /Low confidence in the fitted rate/);
+  assert.equal(sessionJson(Q, []).confidence.rateLowConfidence, false);
 });
 
 // The kept messages a preservedSegment names are found by walking from its tail to its head, so the

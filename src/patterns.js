@@ -38,7 +38,12 @@ export function fmtDuration(ms) {
 }
 
 function itemTokens(L, i) {
-  return L.session.items[i].chars * L.calibration.k;
+  const it = L.session.items[i];
+  const c = L.calibration;
+  const md = it.media;
+  // image and document blocks are counted in tokens (src/images.js), on the session's main model
+  const sc = c.imageScheme || 'std';
+  return it.chars * c.k + (md ? md[sc] + md.gN * (c.imageGuess ? c.imageGuess[sc] : 0) : 0);
 }
 
 export function detectAll(L, opts = {}) {

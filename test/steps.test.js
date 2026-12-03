@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { attribute, tokenizerOf } from '../src/attribute.js';
 import { newSession, pushItem, pushCall } from '../src/session.js';
-import { IMAGE_CHARS } from '../src/claude.js';
+import { mediaOf, addMedia, DOC_TOKENS } from '../src/images.js';
 import { fixedOverhead } from '../src/patterns.js';
 import { renderSession, sessionJson, makeStyle } from '../src/render.js';
 
@@ -30,7 +30,7 @@ function session({ n = 40, chars = 8000, dens = () => 0.25, extra = () => 0, doc
       // Claude Code adds CLAUDE.md again after a compaction
       pushItem(s, { cat: 'instructions', group: 'CLAUDE.md', label: 'CLAUDE.md', chars: 20000 });
     }
-    if (i === docAt) pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages', chars: IMAGE_CHARS, docChars: IMAGE_CHARS });
+    if (i === docAt) pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages', chars: 0, media: addMedia(null, mediaOf({ type: 'document' }, 'document')) });
     pushCall(s, { model: model(i), fresh: 0, read: 0, write5m: Math.round((ctx + 5000 + extra(i)) * mult(i)), output: 10 });
     const d = dens(i);
     pushItem(s, { cat: 'shell', group: 'c' + (i % 4), label: 'Shell: c' + (i % 4), chars });
@@ -88,8 +88,8 @@ test('a document step is found down to a couple of thousand tokens; without a do
   assert.equal(noDoc.calibration.steps, 0);
 });
 
-test('an image whose size matches its placeholder is not reported as hidden', () => {
-  const L = session({ docAt: 15, extra: (i) => (i >= 15 ? 1600 : 0) });
+test('a document whose size matches its estimate is not reported as hidden', () => {
+  const L = session({ docAt: 15, extra: (i) => (i >= 15 ? DOC_TOKENS : 0) });
   assert.equal(L.calibration.steps, 0);
   assert.ok(hidden(L) < 1, `hidden ${hidden(L)}`);
 });
@@ -119,7 +119,7 @@ test('MCP tools loaded by tool search are charged to their server and are not ca
   const s = newSession('claude', 'mem');
   const fixed = [];
   const add = (it) => {
-    s.items.push({ cat: it.cat, group: it.group, label: it.label, chars: it.chars, ts: null, tool: it.tool, path: null, command: null, server: it.server || null, deferred: !!it.deferred, docChars: 0 });
+    s.items.push({ cat: it.cat, group: it.group, label: it.label, chars: it.chars, ts: null, tool: it.tool, path: null, command: null, server: it.server || null, deferred: !!it.deferred, media: null });
     return s.items.length - 1;
   };
   fixed.push(add({ cat: 'system', group: 'system prompt', label: 'System prompt', chars: 40000 }));

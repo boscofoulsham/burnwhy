@@ -4,7 +4,7 @@ import { commandLabel, shellReadPath, mcpServerOf, shortPath, TEST_RUNNER, clean
 import { calibrate, roundCauses } from '../src/attribute.js';
 import { findRate, ratesFor, normaliseModel, loadPrices } from '../src/prices.js';
 import { sparkline } from '../src/render.js';
-import { contentChars, encodeProjectDir, IMAGE_CHARS } from '../src/claude.js';
+import { contentChars, encodeProjectDir } from '../src/claude.js';
 import { fmtTokens } from '../src/patterns.js';
 
 test('commandLabel groups repeated runs of the same command', () => {
@@ -99,7 +99,8 @@ test('sparkline buckets long series into at most the given width', () => {
 
 test('content sizing counts text, images and nested tool results', () => {
   assert.equal(contentChars('abc'), 3);
-  assert.equal(contentChars([{ type: 'text', text: 'abcd' }, { type: 'image', source: { data: 'x'.repeat(99999) } }]), 4 + IMAGE_CHARS);
+  // image blocks are counted in tokens (src/images.js), not characters
+  assert.equal(contentChars([{ type: 'text', text: 'abcd' }, { type: 'image', source: { data: 'x'.repeat(99999) } }]), 4);
   assert.equal(contentChars(null), 0);
 });
 
