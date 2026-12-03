@@ -379,6 +379,9 @@ test('images in context at a tokenizer switch are taken off before the ratio is 
   const { L } = await gen(steps, { sizes: Array(10).fill([1092, 1092]) });
   assert.equal(L.calibration.tokenizerSwitches, 1);
   assert.ok(Math.abs(L.calibration.tokenizerRatio - 1.3) < 0.02, `ratio ${L.calibration.tokenizerRatio}`);
+  // images of known size are not counted as of unknown size, and raise no image note
+  assert.equal(L.confidence.guessedImageCount, 0);
+  assert.equal(L.confidence.imageNote, false);
 });
 
 test('the rate note stays quiet when a mix of dense and sparse outputs moves the rate by chance', async () => {

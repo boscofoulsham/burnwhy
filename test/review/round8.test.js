@@ -13,6 +13,7 @@ import { mkdirSync } from 'node:fs';
 import { parseClaudeSession } from '../../src/claude.js';
 import { parseCodexSession } from '../../src/codex.js';
 import { attribute } from '../../src/attribute.js';
+import { sessionJson } from '../../src/render.js';
 import { imageSize, claudeImageTokens } from '../../src/images.js';
 import { gen8, genCodex8, prng, pngFile, jpegFile, webpFile, trueImageTokens } from './round8-gen.js';
 import { tmp } from './helpers.js';
@@ -203,6 +204,10 @@ test('round8: images of unknown size and mixed sizes are charged near their cost
     assert.ok((x > 0.6 && x < 1.5) || L.confidence.imageNote || L.confidence.hiddenShare >= 0.05, `seed ${seed}: images charged ${x.toFixed(3)}x, no note`);
     // builder: the images are 10-24% of input here, so the note fires whatever they were charged
     assert.equal(L.confidence.imageNote, true, `seed ${seed}`);
+    // the only note here: --json flags it too
+    const j = sessionJson(L, []).confidence;
+    assert.equal(j.imageLowConfidence, true);
+    assert.equal(j.lowConfidence, true, `seed ${seed}: hidden ${j.unexplainedShare}, spread ${j.spreadShare}`);
   }
 });
 
