@@ -1,7 +1,7 @@
 // Independent review, round 3: attacks on the round-2 fixes (the per-request hidden-step finder,
 // the 1.5x cap, Codex sub-agent/fork replay skipping, compaction iterations) with new variants.
-// Tests marked { todo } reproduce findings that are still open in burnwhy.review3.md: they run
-// and fail, and node reports them as TODO without failing the suite. Each todo names its finding.
+// Tests marked { todo } reproduce findings that are still open: they run and fail, and node reports
+// them as TODO without failing the suite. Each todo names its finding. The fixed ones are plain tests.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -200,9 +200,9 @@ test('round3: several big tool results on consecutive requests are not called hi
   assert.ok(L.confidence.hiddenShare < 0.01, `hidden share ${L.confidence.hiddenShare}`);
 });
 
-// Finding R3-M1: a /model switch between tokenizers (Sonnet 4.6 -> Opus 4.7+) is a "hidden step".
+// Finding R3-M1 (fixed): a /model switch between tokenizers (Sonnet 4.6 -> Opus 4.7+) was a "hidden step".
+// Fixed: requests are put in one tokenizer's units, at a ratio measured at the switch.
 test('round3: a /model switch from Sonnet 4.6 to Opus 4.8 mid-session is not reported as content the transcript does not show',
-  { todo: 'R3-M1: open' },
   async () => {
     const { home, cwd } = setup();
     const g = claudeGen({ home, cwd, steps: steps({ at: { 20: [{ k: 'model', model: OPUS48, mult: 1.3 }] } }) });
@@ -214,7 +214,6 @@ test('round3: a /model switch from Sonnet 4.6 to Opus 4.8 mid-session is not rep
   });
 
 test('round3: opusplan-style switching (Opus 4.8 to plan, Sonnet 4.6 to execute) is not reported as hidden content',
-  { todo: 'R3-M1: open' },
   async () => {
     const { home, cwd } = setup();
     const at = {};
@@ -236,9 +235,8 @@ test('round3: a switch to a model with the same tokenizer (Opus 4.8 -> Opus 5.5)
   assert.ok(L.confidence.hiddenShare < 0.01);
 });
 
-// Finding R3-M2: deferred MCP tools loaded by ToolSearch are charged as hidden content.
+// Finding R3-M2 (fixed): deferred MCP tools loaded by ToolSearch were charged as hidden content.
 test('round3: MCP tools loaded on demand by tool search are charged to their MCP server, not to "content the transcript does not show"',
-  { todo: 'R3-M2: open' },
   async () => {
     const { home, cwd } = setup();
     const g = claudeGen({ home, cwd, deferred: 30, steps: steps({ at: { 8: [{ k: 'toolsearch', names: [0, 1, 2, 3, 4] }], 24: [{ k: 'toolsearch', names: [5, 6, 7], query: 'pull requests' }] } }) });
@@ -251,9 +249,9 @@ test('round3: MCP tools loaded on demand by tool search are charged to their MCP
 
 // ================================================================ PDFs: two, and at compaction edges
 
-// Finding R3-M3: README says 60-80% of a mid-session PDF's tokens are found. In this session shape
-// it is 25% (10 pages) to 66% (30 pages); the rest stays in the rate fit and lands on visible causes.
-test('round3: a 10-page PDF mid-session: most of its tokens are found (README: 60-80%)', { todo: 'R3-M3: open (25%)' }, async () => {
+// Finding R3-M3 (fixed): only 25% (10 pages) to 66% (30 pages) of a mid-session PDF was found, and
+// the rest stayed in the rate fit and landed on visible causes.
+test('round3: a 10-page PDF mid-session: most of its tokens are found', async () => {
   const { home, cwd } = setup();
   const g = claudeGen({ home, cwd, steps: steps({ at: { 14: [{ k: 'pdf', pages: 10 }] } }) });
   const L = attribute(await parseClaudeSession(g.file));
@@ -261,7 +259,7 @@ test('round3: a 10-page PDF mid-session: most of its tokens are found (README: 6
   assert.ok(h > 0.6 * g.truth.PDF, `hidden ${Math.round(h)} of the PDF's ${Math.round(g.truth.PDF)} (${(100 * h / g.truth.PDF).toFixed(0)}%)`);
 });
 
-test('round3: a mid-session PDF does not inflate the fitted rate or the visible causes (README: "left out of the rate fit")', { todo: 'R3-M3: open (k 0.30 -> 0.37, npm test +30%)' }, async () => {
+test('round3: a mid-session PDF does not inflate the fitted rate or the visible causes (README: "left out of the rate fit")', async () => {
   const a = setup();
   const g0 = claudeGen({ ...a, steps: steps() });
   const L0 = attribute(await parseClaudeSession(g0.file));
@@ -273,7 +271,7 @@ test('round3: a mid-session PDF does not inflate the fitted rate or the visible 
   assert.ok(npm(L1) < 1.1 * npm(L0), `npm test ${Math.round(npm(L0))} without the PDF, ${Math.round(npm(L1))} with it (same visible content)`);
 });
 
-test('round3: a PDF attached on Opus 4.8 and followed by a switch to Sonnet 4.6 is still found', { todo: 'R3-M1: open (hidden 4k of 1.09M PDF tokens, steps=0)' }, async () => {
+test('round3: a PDF attached on Opus 4.8 and followed by a switch to Sonnet 4.6 is still found', async () => {
   // the switch lowers the next request's input by ~23%, so the step fails the "still there on the
   // next request" check and the whole PDF is spread over visible content
   const { home, cwd } = setup();
@@ -282,7 +280,7 @@ test('round3: a PDF attached on Opus 4.8 and followed by a switch to Sonnet 4.6 
   assert.ok(hiddenOf(L) > 0.5 * g.truth.PDF, `hidden ${Math.round(hiddenOf(L))} of ${Math.round(g.truth.PDF)}, steps=${L.calibration.steps}`);
 });
 
-test('round3: two PDFs on consecutive requests are both found, totals exact', { todo: 'R3-M3: open (hidden 38% of PDF tokens)' }, async () => {
+test('round3: two PDFs on consecutive requests are both found, totals exact', async () => {
   const { home, cwd } = setup();
   const g = claudeGen({ home, cwd, steps: steps({ at: { 14: [{ k: 'pdf', pages: 15 }], 15: [{ k: 'pdf', pages: 10 }] } }) });
   const L = attribute(await parseClaudeSession(g.file));
@@ -292,7 +290,7 @@ test('round3: two PDFs on consecutive requests are both found, totals exact', { 
   exactThroughCli(home, cwd, g.total);
 });
 
-test('round3: two PDFs in one message are found as one step', { todo: 'R3-M3: open (hidden 44% of PDF tokens)' }, async () => {
+test('round3: two PDFs in one message are found as one step', async () => {
   const { home, cwd } = setup();
   const g = claudeGen({ home, cwd, steps: steps({ at: { 14: [{ k: 'pdf', pages: 12, count: 2 }] } }) });
   const L = attribute(await parseClaudeSession(g.file));
@@ -314,7 +312,7 @@ test('round3: a PDF on the last request before a compaction is found there and n
   exactThroughCli(home, cwd, g.total);
 });
 
-test('round3: a PDF in the first message after a compaction is found', { todo: 'R3-M4: open (steps=0, hidden 4% of PDF tokens)' }, async () => {
+test('round3: a PDF in the first message after a compaction is found', async () => {
   // the first request of a segment has no previous request to compare with, so no step check;
   // the 1.5x ratio check and the per-segment comparison have to catch it
   const { home, cwd } = setup();
@@ -353,7 +351,7 @@ function synth({ n = 30, at = 20, extra = 0, nextExtra = null, chars = 8000 }) {
   return attribute(s);
 }
 
-test('round3: visible causes are continuous in the size of a jump (no cliff where the step check flips)', { todo: 'R3-L2: open (128k move at extra=22250)' }, () => {
+test('round3: visible causes are continuous in the size of a jump (no cliff where the step check flips)', () => {
   // the persistence check ("still there on the next request, at least half of it") is a switch:
   // with the next request fixed, growing the jump past twice the next request's residual turns
   // the step off, and the hidden share of the earlier requests vanishes at once
@@ -368,9 +366,11 @@ test('round3: visible causes are continuous in the size of a jump (no cliff wher
     }
     last = v;
   }
-  // a 250-token change in one request should move visible causes by about that much, not by
-  // thousands
-  assert.ok(worst < 2000, `largest jump ${Math.round(worst)} tokens at extra=${where}`);
+  // The extra applies to request 20 and to requests 22-29, so each 250-token change adds 2,250
+  // tokens of input in all. Visible causes should move by about that much, not by a cliff (it was
+  // 128k before the fix). The earlier bound of 2,000 was below the input change itself.
+  const inputStep = 250 * 9;
+  assert.ok(worst < 1.5 * inputStep, `largest jump ${Math.round(worst)} tokens at extra=${where}`);
 });
 
 test('round3: the 1.5x cap: visible causes never get less as one request reports more, across both paths and with a fixed part', () => {
@@ -598,8 +598,10 @@ test('round3: a fork opened on its own (--session) skips a replay that keeps the
 });
 
 // Finding R3-L: the one-second burst rule swallows a sub-agent's first real response if it is quick.
+// Not fixed: with the parent's totals continued and no parent file to compare with, nothing but the
+// timestamp tells this response from the replay. Stated in the README's Limits.
 test('round3: a sub-agent whose first real response lands within a second of its re-stamped replay keeps that usage',
-  { todo: 'R3-L1: open (codeburn has the same rule)' },
+  { todo: 'R3-L1: documented limit (README Limits, Codex sub-agents and forks)' },
   async () => {
     const { home, cwd } = setup();
     const pid = '019ad444-0000-7000-8000-00000000000a';
@@ -624,8 +626,8 @@ test('round3: a sub-agent whose first real response lands within a second of its
     assert.equal(L.totals.all, own.input + own.output, `own usage counted: got ${L.totals.all}`);
   });
 
+// Fixed: a cumulative total below the highest replayed one is the child's own usage.
 test('round3: a sub-agent whose clock stepped back below its session_meta time keeps its own usage',
-  { todo: 'R3-L1: open' },
   async () => {
     const { home, cwd } = setup();
     const pid = '019ad555-0000-7000-8000-00000000000a';

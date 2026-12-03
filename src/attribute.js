@@ -27,7 +27,7 @@
 // An item that stays in context is paid for on every later request: a 7k-token log printed early
 // in a 200-request session costs ~1.4M input tokens. That "carry" is the main thing this reveals.
 
-import { ratesFor } from './prices.js';
+import { ratesFor, normaliseModel } from './prices.js';
 
 export const DEFAULT_TOKENS_PER_CHAR = 0.25;
 
@@ -69,7 +69,7 @@ function* replay(s) {
   const runs = [];
   const fixedRuns = new Map();
   let fixed = null;
-  let hist = { idx: [], cum: [0], seen: 0, d: null };
+  let hist = { idx: [], cum: [0], dcum: [0], seen: 0, d: null };
   runs.push(hist);
   let segment = 0;
   const shapeRun = (hash) => {
@@ -86,9 +86,10 @@ function* replay(s) {
     if (ev.t === 'item') {
       hist.idx.push(ev.i);
       hist.cum.push(hist.cum[hist.cum.length - 1] + s.items[ev.i].chars);
+      hist.dcum.push(hist.dcum[hist.dcum.length - 1] + (s.items[ev.i].docChars || 0));
     } else if (ev.t === 'shape') fixed = shapeRun(ev.hash);
     else if (ev.t === 'compact') {
-      hist = { idx: [], cum: [0], seen: 0, d: null };
+      hist = { idx: [], cum: [0], dcum: [0], seen: 0, d: null };
       runs.push(hist);
       segment++;
     } else if (ev.t === 'call') yield { c: ev.c, fixed, fn: fixed ? fixed.idx.length : 0, hist, n: hist.idx.length, segment, runs };
@@ -162,14 +163,20 @@ export const HIDDEN_RATIO = 1.5;
 export const MAX_UNSEEN = 50000;
 export const MAX_UNSEEN_WITH_SHAPE = 20000;
 
-// A hidden step: one request's input rises by at least STEP_MIN tokens (and 2% of the request)
-// more than its newly visible content explains, by more than STEP_VISIBLE_RATIO times that visible
-// content, and the rise is still there on the next request. The part above that bar is hidden. A 20-page PDF (~40k tokens) passes
-// easily; one image (~1.6k, already counted as a ~1.6k block) does not need to. The ratio keeps
-// dense but visible content, such as a minified bundle at 2-3x the session's average density, from
-// being mistaken for hidden content.
+// A hidden step: one request's input rises by more than its newly visible content explains, and
+// the rise is still there on the next request. Only the part above a bar is called hidden, so a
+// step just over the bar moves almost nothing. The bar depends on what else arrived:
+//   - with an image or document block among the new content (a PDF, a screenshot), the transcript
+//     shows only a placeholder for it, so the jump is most likely that block's real size. The bar
+//     is DOC_STEP_MIN tokens, or the other new content's estimated size (that content would have to
+//     be twice the session's average density to explain the jump), whichever is larger.
+//   - otherwise the bar is STEP_MIN tokens, 2% of the request, or STEP_VISIBLE_RATIO times the new
+//     content's estimated size. The ratio keeps dense but visible content, such as a minified bundle
+//     at 2-3x the session's average density, from being mistaken for hidden content.
 export const STEP_MIN = 3000;
 export const STEP_VISIBLE_RATIO = 2;
+export const DOC_STEP_MIN = 1000;
+export const DOC_VISIBLE_RATIO = 1;
 const STEP_REF = 5; // a one-off dip below the median of this many earlier requests is ignored
 
 function median(a) {
@@ -178,13 +185,18 @@ function median(a) {
 }
 
 /**
- * Finds hidden steps for a given k. Returns, per request in ctx, the hidden level carried (sum of
- * the segment's steps so far) and the steps themselves (where in the history they sit).
+ * Finds hidden steps for a given k. Works on each request's input in the session's reference
+ * tokenizer (Tn, see tokenizerScales). Returns, per request in ctx, the hidden level carried (sum
+ * of the segment's steps so far), the level taken out of the rate fit, and the steps themselves
+ * (where in the history they sit).
  */
 export function findSteps(ctx, k) {
   const level = new Float64Array(ctx.length);
+  const fitLevel = new Float64Array(ctx.length);
   const steps = [];
   const live = (p) => !p.side && p.T > 0;
+  const tn = (p) => p.Tn ?? p.T;
+  const dOf = (p) => p.d || 0;
   // next request of the same segment, for the persistence check
   const next = new Int32Array(ctx.length).fill(-1);
   for (let i = ctx.length - 1, nx = -1, seg = null; i >= 0; i--) {
@@ -196,41 +208,131 @@ export function findSteps(ctx, k) {
     next[i] = nx;
     nx = i;
   }
-  let seg = null, H = 0, prev = -1, ref = [];
+  // where the first image/document block in history positions [from, to) sits
+  const docPos = (p, from) => {
+    const dc = p.hist && p.hist.dcum;
+    if (!dc) return from;
+    for (let j = from; j < p.n; j++) if (dc[j + 1] > dc[j]) return j + 1;
+    return from;
+  };
+  let seg = null, H = 0, F = 0, prev = -1, ref = [];
+  const starts = []; // first request of each earlier segment: residual (less hidden), size, doc chars
   for (let i = 0; i < ctx.length; i++) {
     const p = ctx[i];
     if (!live(p)) continue;
+    let first = false;
     if (p.segment !== seg) {
       seg = p.segment;
       H = 0;
+      F = 0;
       prev = -1;
       ref = [];
+      first = true;
     }
-    const R = p.T - k * p.x;
+    const R = tn(p) - k * p.x;
+    let base = null, dx = 0, dd = 0, pos = 0;
     if (prev >= 0) {
       // the level before this request: the previous request's, unless that was a one-off dip
-      const base = Math.max(ref[ref.length - 1], median(ref));
+      base = Math.max(ref[ref.length - 1], median(ref));
+      dx = p.x - ctx[prev].x;
+      dd = dOf(p) - dOf(ctx[prev]);
+      pos = ctx[prev].n;
+    } else if (starts.length && dOf(p) > 0) {
+      // first request after a compaction, with an image or document in it: no previous request in
+      // this segment, so compare it with the first request of earlier segments, which also carried
+      // the fixed part and little else. Only with a document: without one, the difference between
+      // two segment starts (what Claude Code re-adds after a compaction, say) is not clear evidence.
+      const z = [...starts].sort((u, v) => u.r - v.r)[starts.length >> 1];
+      base = z.r;
+      dd = dOf(p);
+      dx = Math.max(0, p.x - dd - (z.x - z.d)) + dd;
+      pos = 0;
+    }
+    if (base !== null) {
       const h = R - H - base;
-      const vis = Math.max(0, k * (p.x - ctx[prev].x));
-      const bar = Math.max(STEP_MIN, 0.02 * p.T, STEP_VISIBLE_RATIO * vis);
+      const hasDoc = dd > 0;
+      const bar = hasDoc
+        ? Math.max(DOC_STEP_MIN, DOC_VISIBLE_RATIO * k * Math.max(0, dx - dd))
+        : Math.max(STEP_MIN, 0.02 * tn(p), STEP_VISIBLE_RATIO * k * Math.max(0, dx));
       if (h > bar) {
+        // the step is no bigger than what is still there on the next request; taking the smaller
+        // of the two keeps every share continuous (no cliff where a jump stops counting as "still
+        // there")
         const j = next[i];
-        const stays = j < 0 || ctx[j].T - k * ctx[j].x - H - base >= 0.5 * h;
-        if (stays) {
-          // only the part above the bar is called hidden; the rest is treated like any other
-          // variation and shared over visible content. So a step just over the bar moves almost
-          // nothing, and no visible cause gets less when a request reports more input.
-          H += h - bar;
-          steps.push({ i, size: h - bar, segment: seg, pos: ctx[prev].n });
+        const hEff = j < 0 ? h : Math.min(h, tn(ctx[j]) - k * ctx[j].x - H - base);
+        if (hEff > bar) {
+          const size = hEff - bar;
+          H += size;
+          // The whole step is left out of the rate fit once it is clearly a step (twice the bar);
+          // in between, the part left out ramps up from nothing, so the fit has no cliff either.
+          F += Math.min(hEff, 2 * size);
+          steps.push({ i, size, segment: seg, pos: hasDoc ? docPos(p, pos) : pos });
         }
       }
     }
     level[i] = H;
+    fitLevel[i] = F;
     ref.push(R - H);
     if (ref.length > STEP_REF) ref.shift();
+    if (first) starts.push({ r: R - H, x: p.x, d: dOf(p) });
     prev = i;
   }
-  return { level, steps };
+  return { level, fitLevel, steps };
+}
+
+// Tokenizers. "Claude 4.7 and later models and Claude Mythos Preview use a newer tokenizer ...
+// This tokenizer produces approximately 30% more tokens for the same text. The exact increase
+// depends on the content and workload shape. Claude Sonnet 4.6 and earlier models use the previous
+// tokenizer." (https://platform.claude.com/docs/en/about-claude/pricing)
+export const NEW_TOKENIZER_RATIO = 1.3;
+const RATIO_RANGE = [1.0, 1.6];
+
+/** 'claude-new' | 'claude-old' | 'other' */
+export function tokenizerOf(model) {
+  const id = normaliseModel(model);
+  if (!id.startsWith('claude-')) return 'other';
+  if (/mythos/.test(id)) return 'claude-new';
+  const m = /^claude-(?:opus|sonnet|haiku)-(\d+)(?:-(\d{1,2})(?!\d))?/.exec(id);
+  if (m) return Number(m[1]) * 100 + Number(m[2] || 0) >= 407 ? 'claude-new' : 'claude-old';
+  if (/^claude-(?:\d|instant)/.test(id)) return 'claude-old'; // claude-3-5-sonnet-..., claude-2.1
+  return 'other';
+}
+
+/**
+ * Per-request tokenizer scale m, so that T / m is every request's input in one tokenizer (the one
+ * most requests used). When a session switches between the two Claude tokenizers within a
+ * segment, the ratio is measured at the switch: the context is almost the same on both sides, so
+ * the jump in reported input is the tokenizer's (median over all switches). Without a switch inside
+ * a segment, the published ~1.3 is used.
+ */
+export function tokenizerScales(ctx, calls, k) {
+  const fam = ctx.map((p) => tokenizerOf(calls[p.c].model));
+  const live = (p) => !p.side && p.T > 0;
+  let nOld = 0, nNew = 0;
+  ctx.forEach((p, i) => {
+    if (!live(p)) return;
+    if (fam[i] === 'claude-old') nOld++;
+    else if (fam[i] === 'claude-new') nNew++;
+  });
+  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0 };
+  const est = [];
+  for (let i = 0, prev = -1; i < ctx.length; i++) {
+    const p = ctx[i];
+    if (!live(p)) continue;
+    // a switch that also brings an image or document is skipped: that block's real size is unknown
+    if (prev >= 0 && ctx[prev].segment === p.segment && fam[prev] !== fam[i] && fam[prev] !== 'other' && fam[i] !== 'other' && !((p.d || 0) > (ctx[prev].d || 0))) {
+      const a = ctx[prev];
+      const d = k * (p.x - a.x); // new content, in the previous tokenizer's units (close enough)
+      const r = fam[prev] === 'claude-old' ? p.T / (a.T + d) : a.T / (p.T - d);
+      if (Number.isFinite(r) && r > 0) est.push(r);
+    }
+    prev = i;
+  }
+  let ratio = est.length ? median(est) : NEW_TOKENIZER_RATIO;
+  ratio = Math.min(RATIO_RANGE[1], Math.max(RATIO_RANGE[0], ratio));
+  const ref = nNew > nOld ? ratio : 1; // the scale of the tokenizer most requests used
+  const m = fam.map((f) => (f === 'claude-new' ? ratio : 1) / (f === 'other' ? 1 : ref));
+  return { m, ratio, measured: est.length };
 }
 
 /**
@@ -263,19 +365,35 @@ export function attribute(s, opts = {}) {
     const c = s.calls[r.c];
     const T = c.fresh + c.write5m + c.write1h + c.read;
     const x = (r.fixed ? r.fixed.cum[r.fn] : 0) + r.hist.cum[r.n];
-    ctx.push({ ...r, x, T, side: c.side || (c.advisor ? 'advisor' : null) });
+    ctx.push({ ...r, x, d: r.hist.dcum[r.n], T, side: c.side || (c.advisor ? 'advisor' : null) });
   }
-  // fit k and B, find hidden steps with that k, refit without them, until the steps settle
-  const fitOn = (level) => calibrate(ctx.flatMap((p, i) => (p.T > 0 && !p.side ? [{ x: p.x, T: p.T - (level ? level[i] : 0) }] : [])));
+  const live = (p) => p.T > 0 && !p.side;
+  // put every request in one tokenizer's units (sessions that switch between Claude tokenizers)
+  const fitOn = (level) => calibrate(ctx.flatMap((p, i) => (live(p) ? [{ x: p.x, T: (p.Tn ?? p.T) - (level ? level[i] : 0) }] : [])));
+  let tok = tokenizerScales(ctx, s.calls, fitOn(null).k);
+  const applyTok = () => ctx.forEach((p, i) => {
+    p.m = tok.m ? tok.m[i] : 1;
+    p.Tn = p.T / p.m;
+  });
+  applyTok();
   let cal = fitOn(null);
+  if (tok.m) {
+    // once more, with the rate fitted in one tokenizer's units (converted to the old tokenizer's)
+    const oldAt = ctx.findIndex((p) => tokenizerOf(s.calls[p.c].model) === 'claude-old');
+    tok = tokenizerScales(ctx, s.calls, cal.k * tok.m[oldAt]);
+    applyTok();
+    cal = fitOn(null);
+  }
+  // fit k and B, find hidden steps with that k, refit without them, until the fit settles. Running
+  // to a settled fit (rather than stopping when the same requests are flagged) keeps the result
+  // continuous in the input: a step that grows from nothing moves the fit a little, never at once.
   let st = findSteps(ctx, cal.k);
-  for (let it = 0; it < 4 && st.steps.length; it++) {
-    const cal2 = fitOn(st.level);
-    const st2 = findSteps(ctx, cal2.k);
-    const same = st2.steps.length === st.steps.length && st2.steps.every((x, j) => x.i === st.steps[j].i);
+  for (let it = 0; it < 40 && st.steps.length; it++) {
+    const cal2 = fitOn(st.fitLevel);
+    const settled = Math.abs(cal2.k - cal.k) < 1e-9 && Math.abs(cal2.B - cal.B) < 1e-6;
     cal = cal2;
-    st = st2;
-    if (same) break;
+    st = findSteps(ctx, cal.k);
+    if (settled) break;
   }
   const { k, B } = cal;
   const hasShape = s.shapes.size > 0;
@@ -310,17 +428,19 @@ export function attribute(s, opts = {}) {
       a.carried++;
       continue;
     }
-    const S = r.x * k;
+    // k, B and the hidden levels are in the reference tokenizer's units; mi converts to this request's
+    const mi = r.m || 1;
+    const S = r.x * k * mi;
     // hidden steps carried by this request, never more than what its visible content leaves over
-    const H = Math.min(st.level[ci], Math.max(0, T - Math.min(B, T) - S));
+    const H = Math.min(st.level[ci] * mi, Math.max(0, T - Math.min(B * mi, T) - S));
     const Tv = T - H;
-    let b = Math.min(B, Tv);
+    let b = Math.min(B * mi, Tv);
     let scale;
     if (S <= 0) {
       b = Tv;
       scale = 0;
     } else scale = Math.min(HIDDEN_RATIO, (Tv - b) / S);
-    const f = k * scale; // tokens per character for this request
+    const f = k * mi * scale; // tokens per character for this request
     // token-space regions, oldest content first: cache read, then cache write, then uncached
     const regions = [
       ['read', 0, c.read, rate ? rate.read : 0],
@@ -394,7 +514,7 @@ export function attribute(s, opts = {}) {
         const at = Math.min(stp.pos, r.n);
         place(r.hist, j, at);
         j = Math.max(j, at);
-        const amt = Math.min(stp.size, left);
+        const amt = Math.min(stp.size * mi, left);
         split(pos, pos + amt, hidden);
         pos += amt;
         left -= amt;
@@ -550,7 +670,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, steps: st.steps.length },
+    calibration: { ...cal, hasShape, steps: st.steps.length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured },
     calls: perCall,
     items: acc,
     causes,

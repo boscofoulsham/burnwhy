@@ -333,11 +333,14 @@ test('round2: a visible cause never gets less when its request reports more inpu
     assert.ok(got(1.65) >= got(1.55), `${got(1.55)} -> ${got(1.65)}`);
     // and across the whole range in small steps: with big requests the excess becomes a hidden
     // step; with small ones (under the step's 3k-token floor) it crosses the 1.5x line instead
+    // A step that grows is gradually taken out of the global rate fit, which moves every share by
+    // a tiny amount (worst seen: 0.18% in a 5-request session, 0.0004% here); the round-3 cap test
+    // allows 0.5% for the same refit effect. A cliff would be far larger.
     for (const chars of [4000, 100]) {
       let last = -Infinity;
       for (let r = 1.0; r <= 2.5; r += 0.05) {
         const v = got(r, chars);
-        assert.ok(v >= last - 1e-6, `${chars} chars/item: drop at ${r.toFixed(2)}: ${last} -> ${v}`);
+        assert.ok(v >= last - 1e-4 * Math.abs(last), `${chars} chars/item: drop at ${r.toFixed(2)}: ${last} -> ${v}`);
         last = v;
       }
     }
