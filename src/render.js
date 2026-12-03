@@ -163,6 +163,7 @@ function renderFooter(lines, L, opts, st) {
     notes.push(`Request #${cf.worst.request}: ${pct(cf.worst.share, 1)} of its input could not be matched to transcript content.`);
   }
   notes.push(`Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the transcript at ${(1 / c.k).toFixed(1)} chars/token (${c.method === 'fit' ? 'fitted to this session' : 'default'}) and scaled so each request adds up to its reported total.`);
+  if (c.tokenizerRatio) notes.push(`This session used both Claude tokenizers (Claude 4.7 and later, and Sonnet 4.6 and earlier). Requests on the newer one were taken to use ${c.tokenizerRatio.toFixed(2)}x the tokens for the same content (${c.tokenizerSwitches ? `measured at ${c.tokenizerSwitches} ${c.tokenizerSwitches === 1 ? 'switch' : 'switches'}` : 'the published ratio; no switch to measure'}).`);
   if (L.session.badLines) {
     notes.push(L.session.badLast
       ? 'The last line could not be parsed and was skipped (a session still being written ends with a partial line).'
@@ -235,7 +236,7 @@ export function sessionJson(L, findings) {
     requests: L.calls.length,
     compactions: s.compactions.length,
     totals: { ...L.totals, cost: undefined, ...(L.pricing.enabled ? { estCostUsd: +L.totals.cost.toFixed(6) } : {}) },
-    calibration: { tokensPerChar: +L.calibration.k.toFixed(4), fixedBaseline: Math.round(L.calibration.B), method: L.calibration.method, systemPromptInTranscript: L.calibration.hasShape },
+    calibration: { tokensPerChar: +L.calibration.k.toFixed(4), fixedBaseline: Math.round(L.calibration.B), method: L.calibration.method, systemPromptInTranscript: L.calibration.hasShape, newTokenizerRatio: L.calibration.tokenizerRatio ? +L.calibration.tokenizerRatio.toFixed(4) : null },
     confidence: { unexplainedInput: Math.round(L.confidence.hidden), unexplainedShare: +L.confidence.hiddenShare.toFixed(4), worstRequest: L.confidence.worst ? { request: L.confidence.worst.request, unexplainedShare: +L.confidence.worst.share.toFixed(4) } : null },
     causes: L.causes.filter((c) => c.tokens > 0).map((c) => causeJson(c, L.totals.all)),
     findings: findings.map(({ id, kind, tokens, title, lines, fix }) => ({ id, kind, tokens: Math.round(tokens), title, details: lines, fix })),

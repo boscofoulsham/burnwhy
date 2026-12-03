@@ -7,6 +7,7 @@ import { attribute, tokenizerOf } from '../src/attribute.js';
 import { newSession, pushItem, pushCall } from '../src/session.js';
 import { IMAGE_CHARS } from '../src/claude.js';
 import { fixedOverhead } from '../src/patterns.js';
+import { renderSession, sessionJson, makeStyle } from '../src/render.js';
 
 const SONNET46 = 'claude-sonnet-4-6';
 const OPUS48 = 'claude-opus-4-8';
@@ -53,6 +54,12 @@ test('a tokenizer switch is measured at the switch and creates no hidden content
     assert.ok(Math.abs(L.calibration.tokenizerRatio - r) < 0.01, `measured ${L.calibration.tokenizerRatio} for ${r}`);
     assert.ok(L.confidence.hiddenShare < 0.005, `hidden ${L.confidence.hiddenShare}`);
   }
+  // the report says so, in text and JSON
+  const L = session({ model: (i) => (i < 20 ? SONNET46 : OPUS48), mult: (i) => (i < 20 ? 1 : 1.3) });
+  const text = renderSession(L, [], {}, makeStyle(false));
+  assert.match(text, /both Claude tokenizers .* 1\.30x the tokens for the same content \(measured at 1 switch\)/);
+  assert.ok(Math.abs(sessionJson(L, []).calibration.newTokenizerRatio - 1.3) < 0.01);
+  assert.equal(sessionJson(session({}), []).calibration.newTokenizerRatio, null);
 });
 
 test('a document in the switching request is not read as the tokenizer change (published ratio used instead)', () => {

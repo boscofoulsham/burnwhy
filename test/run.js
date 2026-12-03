@@ -1,4 +1,5 @@
-// Portable test runner: Node 18/20 on Windows do not expand globs, so list files ourselves.
+// Portable test runner: lists the test files itself rather than relying on the shell or node to
+// expand globs (Windows shells do not).
 // Every test process gets its own temp folder (TMPDIR/TMP/TEMP), which is removed afterwards, so a
 // run leaves nothing behind even if a test fails or is interrupted before its own cleanup runs.
 import { readdirSync, mkdtempSync, rmSync } from 'node:fs';
