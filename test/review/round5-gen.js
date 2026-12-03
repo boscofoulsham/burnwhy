@@ -96,10 +96,18 @@ export function gen5({ home, cwd, sid = '5a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', 
     else if (st.k === 'rewind') {
       // /rewind "Restore conversation" to the prompt written right after the mark
       const m = marks[st.name];
-      if (st.persist !== false) L.push({ type: 'last-prompt', leafUuid: m.parent, explicit: true, rewound: true, cutUuid: lines[m.line], sessionId: sid });
-      ctx = m.ctx;
-      carry.length = 0;
-      carry.push(...m.carry);
+      if (st.persist !== false) L.push({ type: 'last-prompt', leafUuid: st.bogus ? 'unknown-leaf' : m.parent, explicit: true, rewound: true, cutUuid: st.bogus ? 'unknown-cut' : st.noCut ? undefined : lines[m.line], sessionId: sid });
+      if (st.inKept) {
+        // (builder) the rewound-to message is in a tail a later compaction kept: the context is cut
+        // at that message (summary and the kept messages before it stay)
+        const at = carry.findIndex((c) => c.line >= m.line && c.label !== 'summary');
+        carry.length = at;
+        ctx = fixedTrue + carry.reduce((a, c) => a + c.tok, 0);
+      } else {
+        ctx = m.ctx;
+        carry.length = 0;
+        carry.push(...m.carry);
+      }
       parent = m.parent;
       if (st.aboveCompaction) {
         // the abandoned part held a compaction: 2.1.335 writes a new compact_boundary (trigger manual,
@@ -160,6 +168,32 @@ export function gen5({ home, cwd, sid = '5a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', 
       t += (st.gapSec || 3600) * 1000;
       L.push({ type: 'permission-mode', permissionMode: 'default', sessionId: sid });
       if (st.system) env({ type: 'system', subtype: 'informational', content: 'resumed', level: 'info', isMeta: false });
+    } else if (st.k === 'compact' && st.from) {
+      // (builder) "Summarize from here": the messages before the mark are kept and the rest is
+      // summarized; the context is boundary, kept messages, summary (Toa in the 2.1.335 bundle), so
+      // the kept messages hang off the boundary itself (anchorUuid = the boundary's uuid)
+      const m = marks[st.from];
+      const kept = lines.slice(0, m.line);
+      const keptCarry = carry.filter((c) => c.line < m.line);
+      const tail = parent;
+      parent = null;
+      const b = env({ type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted', level: 'info', logicalParentUuid: tail, compactMetadata: { trigger: 'manual', preTokens: Math.round(ctx) } });
+      b.compactMetadata.preservedMessages = { anchorUuid: b.uuid, uuids: kept, allUuids: kept };
+      if (st.segmentOnly) {
+        b.compactMetadata.preservedSegment = { headUuid: kept[0], anchorUuid: b.uuid, tailUuid: kept[kept.length - 1] };
+        delete b.compactMetadata.preservedMessages;
+      }
+      parent = kept[kept.length - 1];
+      const sum = words(st.summary || 9000, 'summary');
+      env({ type: 'user', isCompactSummary: true, isVisibleInTranscriptOnly: true, message: { role: 'user', content: sum } });
+      ctx = fixedTrue + 0.26 * sum.length + 8 + keptCarry.reduce((a, c) => a + c.tok, 0);
+      carry.length = 0;
+      carry.push(...keptCarry, { label: 'summary', tok: 0.26 * sum.length + 8, line: lines.length - 1 });
+    } else if (st.k === 'queued') {
+      // (builder) a message typed while Claude works, delivered mid-turn as a queued_command attachment
+      const q = words(st.chars || 300, 'queued');
+      env({ type: 'attachment', attachment: { type: 'queued_command', commandMode: 'prompt', prompt: q } });
+      add('prompts', 0.25 * q.length + 8);
     } else if (st.k === 'compact') {
       // auto compaction; with keep (a mark name) the messages since that mark are preserved by uuid
       const keepFrom = st.keep ? marks[st.keep] : null;
@@ -173,6 +207,7 @@ export function gen5({ home, cwd, sid = '5a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', 
       if (kept.length) {
         b.compactMetadata.preservedSegment = { headUuid: kept[0], anchorUuid: s.uuid, tailUuid: kept[kept.length - 1] };
         b.compactMetadata.preservedMessages = { anchorUuid: s.uuid, uuids: kept, allUuids: kept };
+        if (st.segmentOnly) delete b.compactMetadata.preservedMessages; // (builder) older shape
         parent = kept[kept.length - 1];
       }
       ctx = fixedTrue + 0.26 * sum.length + 8 + keptCarry.reduce((a, c) => a + c.tok, 0);

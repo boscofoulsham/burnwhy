@@ -1,6 +1,8 @@
 // Independent review, round 5 (reviewing 3bb9390): /rewind detection on transcripts in the order
 // Claude Code 2.1.33x writes them, branches that are not rewinds, compactions that keep a recent
 // tail, and Codex context-window resets. Open findings are todo tests named after the finding.
+// (Builder, after round 5: R5-M1 and R5-L1 are fixed and their tests no longer todo; more cases
+// are in test/kept.test.js.)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -81,7 +83,7 @@ test('round5: rewinds are found with parallel calls on either side, after a resu
 // system line; an attachment Claude Code appends at the rewind) hides it, and the session is
 // replayed as before the round-4 fix. 2.1.335 also writes an explicit
 // {type:"last-prompt", leafUuid, rewound:true, cutUuid} line at every rewind, which is not read.
-test('round5: a rewind followed by a local command before the next prompt is found', { todo: 'R5-L1' }, async () => {
+test('round5: a rewind followed by a local command before the next prompt is found', async () => {
   for (const mid of [[{ k: 'syscmd', name: 'model' }], [{ k: 'slash', name: 'context' }]]) {
     const r = await gen({ steps: rewound(mid) });
     assert.equal(r.s.rewinds, 1);
@@ -89,7 +91,7 @@ test('round5: a rewind followed by a local command before the next prompt is fou
   }
 });
 
-test('round5: a rewind where Claude Code appends an attachment to the kept conversation is found', { todo: 'R5-L1' }, async () => {
+test('round5: a rewind where Claude Code appends an attachment to the kept conversation is found', async () => {
   const r = await gen({ steps: rewound([], { appendAttachment: true }) });
   assert.equal(r.s.rewinds, 1);
   assert.ok(r.npm > 0.98 && r.npm < 1.1, `npm test ${r.npm.toFixed(3)}x`);
@@ -101,7 +103,7 @@ test('round5: a rewind where Claude Code appends an attachment to the kept conve
 // loader reads them back from before the boundary). Auto (reactive) compaction keeps the newest
 // round(s); "Summarize up to here" / "Summarize from here" and a /rewind above a compaction write
 // the same metadata. burnwhy drops everything before the boundary.
-test('round5: messages a compaction keeps (preservedMessages) stay in context', { todo: 'R5-M1' }, async () => {
+test('round5: messages a compaction keeps (preservedMessages) stay in context', async () => {
   const base = await gen({ steps: steps5({ turn: { 5: [{ k: 'compact' }] } }) });
   for (const keepFrom of [4, 3, 2]) {
     const r = await gen({ steps: steps5({ turn: { [keepFrom]: [{ k: 'mark', name: 'k' }], 5: [{ k: 'compact', keep: 'k' }] } }) });
@@ -111,7 +113,7 @@ test('round5: messages a compaction keeps (preservedMessages) stay in context', 
   }
 });
 
-test('round5: a rewind above a compaction (2.1.335 writes a boundary that keeps the rest) keeps the kept messages', { todo: 'R5-M1' }, async () => {
+test('round5: a rewind above a compaction (2.1.335 writes a boundary that keeps the rest) keeps the kept messages', async () => {
   const r = await gen({ steps: steps5({ turn: { 3: [{ k: 'mark', name: 'a' }], 4: [{ k: 'compact' }], 6: [{ k: 'rewind', name: 'a', aboveCompaction: true }] } }) });
   assert.ok(r.npm > 0.98 && r.npm < 1.1, `npm test ${r.npm.toFixed(3)}x`);
   assert.ok(r.fixed < 1.03, `fixed part ${r.fixed.toFixed(3)}x true`);

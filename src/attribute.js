@@ -260,6 +260,7 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
     if (!live(p)) continue;
     let first = false;
     if (p.segment !== seg) {
+      const before = [...segSteps];
       if (seg !== null) firstSeg = false;
       seg = p.segment;
       H = 0;
@@ -269,6 +270,15 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
       ref = [];
       segSteps.length = 0;
       first = true;
+      // a compaction that keeps messages keeps the hidden content that came with them
+      for (const stp of before) {
+        if (stepPos(stp, p.hist) < 0) continue;
+        const kept = { ...stp, segment: seg, kept: true };
+        H += kept.size;
+        F += kept.fit;
+        steps.push(kept);
+        segSteps.push(kept);
+      }
     }
     const rewound = prev >= 0 && ctx[prev].hist !== p.hist;
     if (rewound) {
@@ -412,9 +422,9 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
     if (fam[i] === 'claude-old') nOld++;
     else if (fam[i] === 'claude-new') nNew++;
   });
-  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0 };
+  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0, skippedDoc: 0 };
   const est = [];
-  let skipped = 0;
+  let skipped = 0, skippedDoc = 0;
   for (let i = 0, prev = -1; i < ctx.length; i++) {
     const p = ctx[i];
     if (!live(p)) continue;
@@ -425,6 +435,8 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
       const carried = hidden ? hidden[prev] * (a.m || 1) : 0;
       if ((p.d || 0) > (a.d || 0) || carried > 0.01 * a.T) {
         skipped++;
+        // with an image or document arriving or in context, or with other hidden content only
+        if ((p.d || 0) > 0) skippedDoc++;
         prev = i;
         continue;
       }
@@ -438,7 +450,7 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
   ratio = Math.min(RATIO_RANGE[1], Math.max(RATIO_RANGE[0], ratio));
   const ref = nNew > nOld ? ratio : 1; // the scale of the tokenizer most requests used
   const m = fam.map((f) => (f === 'claude-new' ? ratio : 1) / (f === 'other' ? 1 : ref));
-  return { m, ratio, measured: est.length, skipped };
+  return { m, ratio, measured: est.length, skipped, skippedDoc };
 }
 
 /**
@@ -790,7 +802,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, steps: st.steps.length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0 },
+    calibration: { ...cal, hasShape, steps: st.steps.filter((x) => !x.kept).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0 },
     calls: perCall,
     items: acc,
     causes,

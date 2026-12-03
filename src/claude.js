@@ -291,14 +291,19 @@ class ClaudeParser {
     this.agentLinks = new Map(); // agentId -> {description, toolUseId}
     this.currentShape = null;
     this.toolDefs = new Map(); // tool name -> full definition size, for tools loaded by tool search
-    // the message tree, for /rewind (see checkRewind)
+    // the message tree, for /rewind and for messages a compaction keeps (see track)
     this.lineNo = 0;
     this.tree = new Map(); // uuid -> line record
-    this.segLines = []; // line records of the current compaction segment, in file order
-    this.segStart = 0; // line number where the current segment starts
+    this.ctx = []; // line records whose messages are in the context now, in context order
+    this.keep = null; // messages the last compaction keeps, waiting for its anchor line
+    this.rewindBoundary = false; // a rewind marker to before the last compaction was just read
+    this.boundaryOfRewind = false;
   }
 
   handle(o) {
+    // messages a compaction keeps go back in right after its anchor (the summary); if the anchor
+    // never comes, before the next line that is not it
+    if (this.keep && o && typeof o === 'object' && typeof o.uuid === 'string' && o.uuid !== this.keep.anchor && !o.isCompactSummary) this.flushKeep();
     const tl = this.s.timeline.length;
     let rec = null;
     try {
@@ -307,9 +312,63 @@ class ClaudeParser {
     } catch {
       this.errors++; // a line we cannot make sense of is skipped, never fatal
     }
-    if (!rec) return;
-    // the history items this line added (Claude lines only ever append to the timeline)
-    for (let j = tl; j < this.s.timeline.length; j++) if (this.s.timeline[j].t === 'item') rec.items.push(this.s.timeline[j].i);
+    if (rec) {
+      // the history items this line added (Claude lines only ever append to the timeline)
+      for (let j = tl; j < this.s.timeline.length; j++) if (this.s.timeline[j].t === 'item') rec.items.push(this.s.timeline[j].i);
+    }
+    if (this.keep && rec && rec.uuid === this.keep.anchor) this.flushKeep();
+  }
+
+  // ---------- compactions that keep messages ----------
+  //
+  // Compaction can keep the newest messages in context (auto compaction keeps the newest round(s);
+  // "Summarize up to here" / "Summarize from here" and a /rewind to before a compaction do the same).
+  // The compact_boundary lists them by uuid in compactMetadata.preservedMessages {anchorUuid, uuids}
+  // or, without that, as preservedSegment {headUuid, anchorUuid, tailUuid}, a parent chain walked
+  // from tail to head. They are not written again after the boundary: Claude Code's transcript
+  // loader reads them back from before it (uuids first, else the segment walk), and the context is
+  // boundary, summary (the anchor), then the kept messages. Checked in the shipped Claude Code
+  // 2.1.335 bundle (the loader that gives up with "preserved_uuid_missing" / "preserved_walk_broken").
+
+  /** The kept messages' line records, in order, from a compact_boundary's metadata. */
+  keptRecords(m) {
+    const out = [];
+    const pm = m.preservedMessages, ps = m.preservedSegment;
+    if (pm && typeof pm === 'object' && Array.isArray(pm.uuids)) {
+      const seen = new Set();
+      for (const u of pm.uuids) {
+        const r = typeof u === 'string' ? this.tree.get(u) : null;
+        if (r && !seen.has(r)) {
+          seen.add(r);
+          out.push(r);
+        }
+      }
+      return { recs: out, anchor: typeof pm.anchorUuid === 'string' ? pm.anchorUuid : null };
+    }
+    if (ps && typeof ps === 'object' && typeof ps.tailUuid === 'string') {
+      const seen = new Set();
+      let cur = ps.tailUuid;
+      while (cur && !seen.has(cur) && seen.size < 1e6) {
+        seen.add(cur);
+        const r = this.tree.get(cur);
+        if (!r) break;
+        out.push(r);
+        if (cur === ps.headUuid) break;
+        cur = r.parent;
+      }
+      return { recs: out.reverse(), anchor: typeof ps.anchorUuid === 'string' ? ps.anchorUuid : null };
+    }
+    return { recs: out, anchor: null };
+  }
+
+  flushKeep() {
+    const k = this.keep;
+    this.keep = null;
+    for (const r of k.recs) {
+      if (r.dead) r.dead = false; // listed as kept: it is in the context again
+      this.ctx.push(r);
+      for (const i of r.items) this.s.timeline.push({ t: 'item', i });
+    }
   }
 
   // ---------- /rewind ----------
@@ -318,44 +377,96 @@ class ClaudeParser {
   // conversation", also Esc Esc) puts you back at an earlier prompt; "Claude Code saves the rewound
   // conversation together with" your next prompt (https://code.claude.com/docs/en/checkpointing),
   // whose parentUuid points back to the message before the prompt you rewound to. The abandoned
-  // messages stay in the file but are no longer sent. Other branches in the tree are not rewinds:
-  // parallel tool calls can record a tool_result and the next tool_use as siblings, and compaction
-  // replays messages with new uuids but the same parent and timestamp; "a real rewind means the
-  // user typed a new message at a different time" (claude-code-log's DAG notes,
-  // https://daaain.github.io/claude-code-log/development/dag/). So a rewind is recognised only by
-  // that signal: a typed prompt whose parent already has another typed prompt below it (through
-  // structural lines only), sent at a different time. What leaves the context is everything that
-  // descends from a typed prompt written after the fork point.
+  // messages stay in the file but are no longer sent.
+  //
+  // Claude Code 2.1.335 also writes an explicit marker at every rewind:
+  // {type:"last-prompt", leafUuid, explicit:true, rewound:true, cutUuid}, where cutUuid is the first
+  // message cut and leafUuid the last one kept (checked in the shipped bundle). When it is there,
+  // everything from cutUuid on leaves the context, whatever is written before the next prompt.
+  //
+  // Older builds write no marker, so the rewind is recognised from the tree. Other branches in the
+  // tree are not rewinds: parallel tool calls can record a tool_result and the next tool_use as
+  // siblings, and compaction replays messages with new uuids but the same parent and timestamp; "a
+  // real rewind means the user typed a new message at a different time" (claude-code-log's DAG
+  // notes, https://daaain.github.io/claude-code-log/development/dag/). So without the marker a
+  // rewind is recognised only by that signal: a typed prompt whose parent already has another typed
+  // prompt below it (through structural lines only), sent at a different time. What leaves the
+  // context is everything that descends from a typed prompt written after the fork point.
 
   /** Records the line in the message tree and, for a typed prompt, checks for a rewind first. */
   track(o) {
     if (!o || typeof o !== 'object') return null;
     const no = ++this.lineNo;
+    if (o.type === 'last-prompt' && o.rewound === true) {
+      this.rewindMarker(o);
+      return null;
+    }
     const boundary = o.type === 'system' && o.subtype === 'compact_boundary';
+    this.boundaryOfRewind = boundary && this.rewindBoundary === true;
+    if (typeof o.uuid === 'string') this.rewindBoundary = false;
     if (boundary) {
-      this.segLines = [];
-      this.segStart = no;
+      this.ctx = [];
+      this.keep = null;
+      const m = o.compactMetadata && typeof o.compactMetadata === 'object' ? o.compactMetadata : {};
+      const k = this.keptRecords(m);
+      if (k.recs.length) this.keep = { recs: k.recs, anchor: k.anchor };
     }
     const prompt = isTypedPrompt(o);
     if (prompt && typeof o.parentUuid === 'string') this.checkRewind(o);
     const uuid = typeof o.uuid === 'string' && o.uuid ? o.uuid : null;
     if (!uuid || this.tree.has(uuid)) {
       // no uuid (or a repeated one): its items go with the line before it
-      return this.segLines.length ? this.segLines[this.segLines.length - 1] : null;
+      return this.ctx.length ? this.ctx[this.ctx.length - 1] : null;
     }
     const conv = (o.type === 'user' || o.type === 'assistant') && !o.isMeta;
-    const rec = { uuid, parent: typeof o.parentUuid === 'string' ? o.parentUuid : null, no, pos: this.segLines.length, prompt, conv, ts: o.timestamp ?? null, items: [], dead: false };
+    const rec = { uuid, parent: typeof o.parentUuid === 'string' ? o.parentUuid : null, no, prompt, conv, ts: o.timestamp ?? null, items: [], dead: false };
     this.tree.set(uuid, rec);
-    this.segLines.push(rec);
+    this.ctx.push(rec);
+    // a boundary whose kept messages hang off the boundary itself (a /rewind to before a compaction)
+    if (boundary && this.keep && (this.keep.anchor === uuid || !this.keep.anchor)) this.keep.anchor = uuid;
     return rec;
+  }
+
+  /** Takes ctx[from..] out of the context (a rewind). */
+  cut(from) {
+    const drop = [];
+    for (const L of this.ctx.slice(from)) {
+      if (L.dead) continue;
+      L.dead = true;
+      for (const i of L.items) drop.push(i);
+    }
+    this.ctx.length = from;
+    if (!drop.length) return;
+    this.s.rewinds++;
+    this.s.timeline.push({ t: 'rewind', drop });
+  }
+
+  rewindMarker(o) {
+    if (this.keep) this.flushKeep();
+    const cut = typeof o.cutUuid === 'string' ? this.tree.get(o.cutUuid) : null;
+    let at = cut ? this.ctx.indexOf(cut) : -1;
+    if (at < 0) {
+      // no cut message in the context: cut after the last message kept
+      const leaf = typeof o.leafUuid === 'string' ? this.tree.get(o.leafUuid) : null;
+      const j = leaf ? this.ctx.indexOf(leaf) : -1;
+      if (j >= 0) at = j + 1;
+    }
+    if (at >= 0 && at < this.ctx.length) this.cut(at);
+    else if (at < 0 && (cut || (typeof o.leafUuid === 'string' && this.tree.has(o.leafUuid)))) {
+      // a rewind to before the last compaction: Claude Code writes a new compact_boundary next,
+      // which keeps the rest of the conversation (handled as kept messages); it is this rewind,
+      // not another compaction
+      this.s.rewinds++;
+      this.rewindBoundary = true;
+    }
   }
 
   checkRewind(o) {
     const P = this.tree.get(o.parentUuid);
-    // the fork point must be in the current compaction segment, and not the line just before
-    if (!P || P.no < this.segStart || P.pos < 0 || this.segLines[P.pos] !== P) return;
-    if (P.pos === this.segLines.length - 1) return;
-    const after = this.segLines.slice(P.pos + 1);
+    // the fork point must be in the context now, and not the line just before
+    const at = P ? this.ctx.lastIndexOf(P) : -1;
+    if (at < 0 || at === this.ctx.length - 1) return;
+    const after = this.ctx.slice(at + 1);
     // is there an earlier typed prompt hanging off P (through structural lines only), typed at a
     // different time? That prompt is the one the user rewound to.
     const reachesP = (L) => {
@@ -383,6 +494,7 @@ class ClaudeParser {
         }
       }
     }
+    this.ctx = this.ctx.filter((L) => !L.dead);
     if (!drop.length) return;
     this.s.rewinds++;
     this.s.timeline.push({ t: 'rewind', drop });
@@ -418,7 +530,8 @@ class ClaudeParser {
           const m = o.compactMetadata || {};
           const ev = { t: 'compact', ts, preTokens: nn(m.preTokens), trigger: m.trigger || null };
           s.timeline.push(ev);
-          s.compactions.push(ev);
+          if (this.boundaryOfRewind) ev.rewind = true; // already counted as a rewind
+          else s.compactions.push(ev);
         }
         return;
       case 'attachment':
