@@ -3,8 +3,9 @@
 // image, and the rate note's new bar. Sessions come from round8-gen.js, written from scratch for
 // this round: real image files (PNG, JPEG with EXIF, WebP), real multi-page PDFs, screenshots that
 // arrive with dense page text in the same tool result, images with a file path in place of the
-// data, and an image truth from a port of Anthropic's published Python reference. Open findings are
-// todo tests named after the finding (see burnwhy.review8.md).
+// data, and an image truth from a port of Anthropic's published Python reference. Open findings were
+// todo tests named after the finding (see burnwhy.review8.md); R8-M1 and R8-M2 are fixed and now
+// plain tests.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -184,7 +185,7 @@ test('round8: the rate note fires when image data overstates what was sent (esti
   }
 });
 
-// ---------------------------------------------------------------- open findings
+// ---------------------------------------------------------------- findings (fixed after round 8)
 
 // R8-M1. Images of unknown size get one size, the median jump where they arrive. When most of them
 // are small (zoom crops, 240x160 = 54 tokens) and the rest are full screenshots (1920x1080 = 1,560
@@ -192,11 +193,16 @@ test('round8: the rate note fires when image data overstates what was sent (esti
 // excess goes to text causes (text error up to 22%, against 11-14% for the same session without
 // images), and the note, which measures the guessed images at the guessed size, stays quiet though
 // images of unknown size are 10-17% of input.
-test('round8: images of unknown size and mixed sizes are charged near their cost, or the report says it cannot', { todo: 'R8-M1' }, async () => {
+// Builder, after round 8: images of unknown size are no longer sized from the session. They count at
+// the default 1,196 (here 1.3-2.9x their real cost on seeds 1-6), and the image note is judged at the
+// most one image can cost on the tier (1,568 here): 32-41% of input, so it fires on every seed.
+test('round8: images of unknown size and mixed sizes are charged near their cost, or the report says it cannot', async () => {
   for (const seed of [1, 2, 4]) {
     const { g, L } = await run((cwd) => build(seed, 70, cwd, { tool: (i, r) => (i % 2 ? { k: 'tool', name: 'mcp__browser__zoom', input: {}, label: 'MCP output: browser zoom', chars: 40, dens: 0.3, imgs: [r() < 0.6 ? { w: 240, h: 160, missing: true } : { w: 1920, h: 1080, missing: true }] } : null) }), { seed });
     const x = score(L, g.truth, ['MCP output: browser zoom']).ratio('MCP output: browser zoom');
-    assert.ok((x > 0.6 && x < 1.5) || L.confidence.guessedImageShare >= 0.1 || L.confidence.hiddenShare >= 0.05, `seed ${seed}: images charged ${x.toFixed(3)}x, no note`);
+    assert.ok((x > 0.6 && x < 1.5) || L.confidence.imageNote || L.confidence.hiddenShare >= 0.05, `seed ${seed}: images charged ${x.toFixed(3)}x, no note`);
+    // builder: the images are 10-24% of input here, so the note fires whatever they were charged
+    assert.equal(L.confidence.imageNote, true, `seed ${seed}`);
   }
 });
 
@@ -205,7 +211,9 @@ test('round8: images of unknown size and mixed sizes are charged near their cost
 // the unmeasured default (1,196), the switch is measured anyway, and the difference goes into the
 // tokenizer ratio: the footer says 1.48-1.54x "measured at 1 switch" for a true 1.30; screenshots are
 // charged 0.55x and no note appears.
-test('round8: a tokenizer switch with images of unknown size in context is not measured from them', { todo: 'R8-M2' }, async () => {
+// Builder, after round 8: a switch with an image of unknown size in context is skipped like one with
+// hidden content, so the published 1.3 is used and the footer says why.
+test('round8: a tokenizer switch with images of unknown size in context is not measured from them', async () => {
   const shot = { k: 'tool', name: 'mcp__playwright__browser_take_screenshot', input: {}, label: 'MCP output: playwright browser_take_screenshot', chars: 60, dens: 0.3, imgs: [{ w: 1920, h: 1080, missing: true }] };
   const { L } = await run((cwd) => build(1, 70, cwd, { before: { 30: [{ k: 'model', model: 'claude-opus-4-8' }] }, tool: (i) => (i < 28 && i % 3 === 1 ? shot : null) }));
   const c = L.calibration;

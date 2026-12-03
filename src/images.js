@@ -20,17 +20,17 @@
 // the rest of a PDF shows up as a jump in reported input and is found as a hidden step.
 //
 // Codex (OpenAI models): patch-based sizing, ceil(width/32) x ceil(height/32) patches after fitting
-// the image in 2,048 px, a patch budget, and a per-model multiplier (1.2 for gpt-5.2 and later
+// the image in 2,048 px, within a patch budget, and a per-model multiplier (1.2 for gpt-5.2 and later
 // gpt-5.x models) (https://developers.openai.com/api/docs/guides/images-vision, "Calculating costs",
 // checked 3 Dec 2026). ASSUMED: every Codex model is sized like gpt-5.2 in that table (2,048 px,
 // 6,144 patches, x1.2); the table differs by model and Codex does not record which applies.
 //
 // Where the data gives no size (not base64, cut off, or a file path in place of the data, as some
-// Claude in Chrome screenshots record: https://claudeissues.com/issue/35310), an image starts out
-// as a 1280x720 screenshot (ASSUMED: Playwright's default viewport, the common browser-automation
-// size): 1,196 tokens on Claude (both tiers), 1,104 on Codex. With three or more of them, their size
-// is then measured from the session's own reported input (src/attribute.js), within the tier's
-// limits. The report says when such images are a large share of the input.
+// Claude in Chrome screenshots record: https://claudeissues.com/issue/35310), an image is counted as
+// a 1280x720 screenshot (ASSUMED: Playwright's default viewport, the common browser-automation
+// size): 1,196 tokens on Claude (both tiers), 1,104 on Codex. It is not sized from the session
+// (src/attribute.js says why); the report says when such images could be a large share of the
+// input, judged at MAX_IMAGE_TOKENS each.
 
 export const TIERS = {
   standard: { edge: 1568, max: 1568 },
@@ -38,9 +38,7 @@ export const TIERS = {
 };
 export const DOC_TOKENS = 1568;
 export const DEFAULT_SIZE = [1280, 720];
-// the most one image can cost on each scheme (Codex: 6,144 patches x 1.2)
-export const MAX_IMAGE_TOKENS = { std: TIERS.standard.max, high: TIERS.high.max, oai: Math.ceil(6144 * 1.2) };
-const OAI = { edge: 2048, budget: 6144, mult: 1.2 };
+const OAI = { edge: 2048, mult: 1.2 };
 
 /** Visual tokens of a w x h image on a Claude tier ('standard' or 'high'), after any downscaling. */
 export function claudeImageTokens(w, h, tier = 'standard') {
@@ -71,19 +69,8 @@ export function codexImageTokens(w, h) {
     w = Math.max(1, Math.floor(w * fit));
     h = Math.max(1, Math.floor(h * fit));
   }
-  const patches = (a, b) => Math.ceil(a / 32) * Math.ceil(b / 32);
-  if (patches(w, h) > OAI.budget) {
-    let f = Math.sqrt((32 * 32 * OAI.budget) / (w * h));
-    let w2 = Math.floor(w * f), h2 = Math.floor(h * f);
-    while (patches(w2, h2) > OAI.budget) {
-      f *= 0.995;
-      w2 = Math.floor(w * f);
-      h2 = Math.floor(h * f);
-    }
-    w = Math.max(1, w2);
-    h = Math.max(1, h2);
-  }
-  return Math.ceil(patches(w, h) * OAI.mult);
+  // the 6,144-patch budget is never reached: 2,048 x 2,048 px is 4,096 patches
+  return Math.ceil(Math.ceil(w / 32) * Math.ceil(h / 32) * OAI.mult);
 }
 
 // Base64 needed to see the header: PNG, GIF and WebP give their size in the first 30 bytes; a JPEG
@@ -154,6 +141,8 @@ export function imageTokens(w, h) {
   return { std: claudeImageTokens(w, h, 'standard'), high: claudeImageTokens(w, h, 'high'), oai: codexImageTokens(w, h) };
 }
 export const DEFAULT_IMAGE_TOKENS = imageTokens(...DEFAULT_SIZE);
+// the most one image can cost on each scheme (Codex: 2,048 x 2,048 px, 64 x 64 patches x 1.2)
+export const MAX_IMAGE_TOKENS = { std: TIERS.standard.max, high: TIERS.high.max, oai: codexImageTokens(OAI.edge, OAI.edge) };
 
 /**
  * One image or document block: its token cost on each pricing scheme, or `guessed` for an image

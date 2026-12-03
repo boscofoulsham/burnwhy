@@ -125,11 +125,12 @@ function* replay(s) {
 
 /** Largest j with cum[j] <= x (cum is non-decreasing, cum[0] = 0). */
 const SCHEMES = ['std', 'high', 'oai'];
-// Images whose size the transcript does not give start as a typical screenshot. With at least this
-// many of them arriving on their own (no other image or document in the same request), the jumps in
-// reported input where they arrive measure their real size: the median jump is added to every such
-// image of the session, within the most one image can cost, and the fit is run again.
-export const GUESS_MIN_JUMPS = 3;
+// Images whose size the transcript does not give are counted at a stated default (a 1280x720
+// screenshot, src/images.js) and never sized from the session: one size for every such image can be
+// far off when they differ (zoom crops and full screenshots), and nothing in the report would show
+// it. Instead, the image note fires when they could be IMAGE_NOTE of the input or more: their count
+// times the most one image can cost on the tier, so a low default can't keep the note quiet.
+export const IMAGE_NOTE = 0.1;
 
 function locate(cum, x, hi) {
   let lo = 0;
@@ -478,8 +479,10 @@ export function tokenizerOf(model) {
  * a segment, the published ~1.3 is used.
  *
  * A switch is no measure when content the transcript does not show is involved: an image or
- * document arriving with the switch (its real size is unknown), or hidden content already carried
- * (`hidden`, per request, from a first pass). Images and PDF pages are priced largely by their
+ * document arriving with the switch (its real size is unknown), an image of unknown size in
+ * context (it is counted at a default size on both sides, but its real cost changes with the image
+ * tier: a 1920x1080 screenshot is 1,560 tokens on Sonnet 4.6 and 2,691 on Opus 4.8), or hidden
+ * content already carried (`hidden`, per request, from a first pass). Images and PDF pages are priced largely by their
  * pixels (https://platform.claude.com/docs/en/build-with-claude/vision), which the text tokenizer
  * does not change, so they would pull the measured ratio towards 1. Such switches are counted in
  * `skipped`.
@@ -504,7 +507,7 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
       // hidden content carried into the switch, as a share of the request (1% skews the ratio by
       // well under 0.01)
       const carried = hidden ? hidden[prev] * (a.m || 1) : 0;
-      if ((p.d || 0) > (a.d || 0) || carried > 0.01 * a.T) {
+      if ((p.d || 0) > (a.d || 0) || (p.g || 0) > 0 || carried > 0.01 * a.T) {
         skipped++;
         // with an image or document arriving or in context, or with other hidden content only
         if ((p.d || 0) > 0) skippedDoc++;
@@ -531,28 +534,6 @@ function mainScheme(ctx) {
   const n = { std: 0, high: 0, oai: 0 };
   for (const p of ctx) if (!p.side) n[p.sc]++;
   return Object.keys(n).sort((a, b) => n[b] - n[a])[0];
-}
-
-/**
- * Per pricing scheme, how far each image of unknown size was off its current estimate: the jump in
- * reported input (less what the rate explains of the other new content) at a request where such
- * images arrived and no other image or document did, per image. Only requests that follow another
- * request in the same stretch of history, on the same scheme and tokenizer, are measured.
- */
-export function imageJumps(ctx, k) {
-  const out = { std: [], high: [], oai: [] };
-  for (let i = 0, prev = -1; i < ctx.length; i++) {
-    const p = ctx[i];
-    if (p.side || !(p.T > 0)) continue;
-    const a = prev >= 0 ? ctx[prev] : null;
-    prev = i;
-    if (!a || a.hist !== p.hist || a.segment !== p.segment || a.sc !== p.sc || a.m !== p.m) continue;
-    const ng = p.g - a.g;
-    if (!(ng > 0) || p.d - a.d !== ng) continue;
-    const h = (p.Tn - k * p.x - (a.Tn - k * a.x)) * (p.m || 1);
-    out[p.sc].push(h / ng);
-  }
-  return out;
 }
 
 // The rate note: a fitted rate this far from the rate on the requests with no image or document in
@@ -626,8 +607,10 @@ export function attribute(s, opts = {}) {
   // apart from visible content, so it was spread over the visible causes
   let spread = 0, worstSpread = null;
   // input charged to image and document blocks at their estimated size, and the part of it for
-  // images whose size the transcript did not give (counted as a typical screenshot)
-  let media = 0, guessed = 0;
+  // images whose size the transcript did not give (counted at the default size); guessedMax is what
+  // those images would be at the most one image can cost on each request's tier
+  let media = 0, guessed = 0, guessedMax = 0;
+  const guess = DEFAULT_IMAGE_TOKENS;
 
   // pass 1: context size of each request
   const ctx = [];
@@ -642,9 +625,6 @@ export function attribute(s, opts = {}) {
     const sc = schemeOf(s.agent, tokenizerOf(c.model));
     ctx.push({ ...r, x, d: r.hist.dcum[r.n], Ik: r.hist.icum[sc][r.n], g: r.hist.gcum[r.n], sc, T, side: c.side || (c.advisor ? 'advisor' : null) });
   }
-  // tokens per image of unknown size, per scheme, and how many jumps measured it
-  const guess = { ...DEFAULT_IMAGE_TOKENS };
-  const guessJumps = { std: 0, high: 0, oai: 0 };
   const live = (p) => p.T > 0 && !p.side;
   const hasShape = s.shapes.size > 0;
   const stepOpts = { cap: hasShape ? MAX_UNSEEN_WITH_SHAPE : MAX_UNSEEN };
@@ -663,10 +643,8 @@ export function attribute(s, opts = {}) {
     p.m = tok.m ? tok.m[i] : 1;
     p.Tn = (p.T - p.I) / p.m;
   });
-  const fitAll = () => {
   for (const p of ctx) {
     p.I = p.Ik + p.g * guess[p.sc];
-    p.m = undefined;
     p.Tn = p.T - p.I;
   }
   tok = tokenizerScales(ctx, s.calls, fitOn(null).k);
@@ -706,24 +684,6 @@ export function attribute(s, opts = {}) {
     st = findSteps(ctx, cal.k, stepOpts);
     if (settled) break;
   }
-  };
-  fitAll();
-  // Size the images of unknown size from the jumps where they arrive (see GUESS_MIN_JUMPS), and fit
-  // again; a second round takes up what the first one's rate moved.
-  for (let round = 0; round < 3; round++) {
-    const jumps = imageJumps(ctx, cal.k);
-    let moved = false;
-    for (const sc of SCHEMES) {
-      const js = jumps[sc];
-      if (js.length < GUESS_MIN_JUMPS) continue;
-      guessJumps[sc] = js.length;
-      const g = Math.min(MAX_IMAGE_TOKENS[sc], Math.max(1, guess[sc] + median(js)));
-      if (Math.abs(g - guess[sc]) > 0.005 * guess[sc]) moved = true;
-      guess[sc] = g;
-    }
-    if (!moved) break;
-    fitAll();
-  }
   const { k, B } = cal;
   const shift = clean ? rateShiftOf(ctx, st, k, clean.k) : null;
 
@@ -745,6 +705,7 @@ export function attribute(s, opts = {}) {
     }
     const wRate = rate ? (c.write5m + c.write1h > 0 ? (c.write5m * rate.write5m + c.write1h * rate.write1h) / (c.write5m + c.write1h) : rate.write5m) : 0;
     const write = c.write5m + c.write1h;
+    if (!r.side && r.g > 0) guessedMax += Math.min(T, r.g * MAX_IMAGE_TOKENS[r.sc]);
     if (r.side) {
       // advisor and server-side compaction sub-inferences read their own copy of the context;
       // we only know their totals
@@ -1001,6 +962,8 @@ export function attribute(s, opts = {}) {
   }
   let cost = base.cost + hidden.cost + overFixed.cost + output.cost + side.advisor.cost + side.compaction.cost;
   for (let i = 0; i < N; i++) cost += acc.cost[i];
+  let guessedCount = 0;
+  for (let i = 0; i < N; i++) if (s.items[i].media) guessedCount += s.items[i].media.gN;
   let hiddenAll = hidden.read + hidden.write + hidden.fresh + overFixed.read + overFixed.write + overFixed.fresh;
   for (const sl of subs) {
     totals.read += sl.totals.read;
@@ -1011,6 +974,8 @@ export function attribute(s, opts = {}) {
     hiddenAll += sl.confidence.hidden;
     media += sl.confidence.media;
     guessed += sl.confidence.guessedImages;
+    guessedMax += sl.confidence.guessedImagesMax;
+    guessedCount += sl.confidence.guessedImageCount;
     priced += sl.pricing.priced;
     unpriced += sl.pricing.unpriced;
     for (const m of sl.pricing.unpricedModels) unpricedModels.add(m);
@@ -1035,7 +1000,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, imageGuess: guess, imageGuessJumps: guessJumps, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0 },
+    calibration: { ...cal, hasShape, imageGuess: { ...guess }, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0 },
     calls: perCall,
     items: acc,
     causes,
@@ -1051,7 +1016,12 @@ export function attribute(s, opts = {}) {
       rateShiftSE: shift ? shift.se : 0, cleanSteps: shift ? shift.n : 0,
       rateNote: !!shift && shift.note,
       media, mediaShare: totals.input > 0 ? media / totals.input : 0,
+      // images of unknown size: how many, the input charged to them at the default size, and the
+      // input they would take at the most one image can cost (the note is judged on that)
+      guessedImageCount: guessedCount,
       guessedImages: guessed, guessedImageShare: totals.input > 0 ? guessed / totals.input : 0,
+      guessedImagesMax: guessedMax, guessedImageMaxShare: totals.input > 0 ? guessedMax / totals.input : 0,
+      imageNote: totals.input > 0 && guessedMax / totals.input >= IMAGE_NOTE,
     },
     subagents: subs,
     pricing: { enabled: !!prices, priced, unpriced, unpricedModels: [...unpricedModels], path: prices ? prices.path : null, asOf: prices ? prices.asOf : null },

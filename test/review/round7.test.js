@@ -51,8 +51,9 @@ function measure(L, truth) {
   // builder, R7-L1: the rate note's bar (a minimum of document-free increments and a shift several
   // standard errors wide) is decided in attribute() as confidence.rateNote
   if (cf.rateNote) notes.push('rate');
-  // builder, R7-M1: images whose size the transcript does not give, as a share of input
-  if (cf.guessedImageShare >= 0.1) notes.push('images');
+  // builder, R7-M1 and R8-M1: images whose size the transcript does not give, judged at the most one
+  // image can cost (confidence.imageNote)
+  if (cf.imageNote) notes.push('images');
   return { est, textErr: err / tot, notes, k: L.calibration.k, cleanK: cf.cleanK, ratio: (g) => est[g] / truth[g] };
 }
 
@@ -93,15 +94,18 @@ test('round7: ten realistic sessions: exact totals, compactions and rewinds coun
   const want = {
     plain: { notes: [] },
     shots46: { notes: [] },
-    // builder, R7-M1: the generator's image data has no pixel size, so the screenshots (3.2-4.8k
-    // tokens each) are sized from the session's own jumps and the image note says so
-    browser48: { notes: ['images'] },
+    // builder, R8-M1: the generator's image data has no pixel size, so the screenshots (3.2-4.8k
+    // tokens each) are counted at the default 1,196: the excess above the step bar is found as
+    // hidden content, the part under it is spread, and the image note says their share is uncertain
+    browser48: { notes: ['hidden', 'spread', 'images'] },
     pdfKeepRewind: { notes: ['hidden'], rewinds: 1, compactions: 1 },
     pdfWithLog: { notes: ['spread'], compactions: 1 },
     longSmall: { notes: [], rewinds: 2, compactions: 3 },
     smallShot: { notes: [] },
     switchDoc: { notes: [] },
-    codex: { notes: [], compactions: 1 },
+    // builder, R8-M1: two images whose data gives no size (1,105 tokens each, 2.7% of input on seed 1)
+    // could be 12% at the most one Codex image can cost (4,916), so the image note says so
+    codex: { notes: ['images'], compactions: 1 },
     firstShot: { notes: ['hidden'], compactions: 1 },
   };
   for (const [name, w] of Object.entries(want)) {

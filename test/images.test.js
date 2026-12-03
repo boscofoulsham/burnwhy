@@ -5,12 +5,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { imageSize, claudeImageTokens, codexImageTokens, mediaOf, DEFAULT_IMAGE_TOKENS, DOC_TOKENS } from '../src/images.js';
+import { imageSize, claudeImageTokens, codexImageTokens, mediaOf, DEFAULT_IMAGE_TOKENS, MAX_IMAGE_TOKENS, DOC_TOKENS } from '../src/images.js';
 import { measureContent, parseClaudeSession } from '../src/claude.js';
 import { attribute, RATE_NOTE_MIN } from '../src/attribute.js';
 import { detectAll } from '../src/patterns.js';
 import { renderSession, sessionJson, makeStyle } from '../src/render.js';
-import { gen7, rng } from './review/round7-gen.js';
+import { gen7, rng, session } from './review/round7-gen.js';
 import { tmp, run } from './review/helpers.js';
 
 // ---------------------------------------------------------------- image headers
@@ -96,7 +96,11 @@ test('images: token cost follows the published table on both Claude tiers, and t
     assert.ok(claudeImageTokens(w, h, 'high') <= 4784);
   }
   assert.equal(codexImageTokens(1280, 720), 1104); // 40 x 23 patches x 1.2
-  assert.ok(codexImageTokens(8000, 8000) <= Math.ceil(6144 * 1.2));
+  // fitted in 2,048 px: at most 64 x 64 patches x 1.2, whatever the size
+  assert.equal(codexImageTokens(8000, 8000), 4916);
+  assert.equal(codexImageTokens(2048, 2048), 4916);
+  assert.equal(codexImageTokens(8000, 4000), Math.ceil(64 * 32 * 1.2));
+  assert.deepEqual(MAX_IMAGE_TOKENS, { std: 1568, high: 4784, oai: 4916 });
   assert.deepEqual(DEFAULT_IMAGE_TOKENS, { std: 1196, high: 1196, oai: 1104 });
 });
 
@@ -184,31 +188,108 @@ test('images of known size are charged their published cost on each tier, and te
   }
 });
 
-test('images of unknown size are sized from the jumps where they arrive, and the report says so', async () => {
-  // Opus 4.8 high-resolution captures of 3.2-4.8k tokens, with no pixel size in the data: they start
-  // as 1280x720 screenshots (~1.2k) and are measured from the session's own jumps
+test('images of unknown size are counted at the default size, and the note says what they could be (R8-M1)', async () => {
+  // Opus 4.8 high-resolution captures of 3.2-4.8k tokens, with no pixel size in the data: each is
+  // counted as a 1280x720 screenshot (1,196), never sized from the session's jumps. The excess above
+  // the step bar is found as hidden content, and the part under it is spread over visible content.
   for (let seed = 1; seed <= 2; seed++) {
     const { g, L } = await gen(browser(seed, (n, r) => Math.round(3200 + 1600 * r())), { model: 'claude-opus-4-8' });
+    const c = L.calibration, cf = L.confidence;
+    assert.equal(c.imageScheme, 'high');
+    assert.equal(c.imageGuess.high, DEFAULT_IMAGE_TOKENS.high);
+    assert.equal(cf.guessedImageCount, 36);
+    // README: snapshots and clicks 1.19x to 1.28x on seeds 1-6
     for (const label of [SNAP, CLICK]) {
       const x = byLabel(L, label) / g.truth[label];
-      assert.ok(x > 0.85 && x < 1.15, `seed ${seed}: ${label} charged ${x.toFixed(3)}x`);
+      assert.ok(x > 1.15 && x < 1.32, `seed ${seed}: ${label} charged ${x.toFixed(3)}x`);
     }
-    const c = L.calibration;
-    assert.equal(c.imageScheme, 'high');
-    assert.ok(c.imageGuessJumps.high >= 30, `${c.imageGuessJumps.high} jumps`);
-    assert.ok(c.imageGuess.high > 3600 && c.imageGuess.high < 4400, `sized at ${c.imageGuess.high}`);
-    assert.ok(L.confidence.guessedImageShare >= 0.1);
+    assert.ok(cf.hiddenShare > 0.2, `seed ${seed}: hidden ${cf.hiddenShare}`);
+    assert.ok(cf.guessedImageShare > 0.1 && cf.guessedImageMaxShare > 3 * cf.guessedImageShare - 0.01);
+    assert.equal(cf.imageNote, true);
     const text = footer(L);
-    assert.match(text, /Low confidence: [\d.]+% of input is images whose size the transcript does not give/);
-    assert.match(text, /sized from the jumps in reported input where \d+ of them arrived: ~[\d.]+k tokens each/);
+    assert.match(text, /Low confidence: 36 images have no size in the transcript \(the image data is missing or unreadable\)\. Each was counted as a 1280x720 screenshot \(~1\.2k tokens\), [\d.]+% of input; at the most one image can cost on this model \(~4\.8k tokens\) they would be [\d.]+%\. So the share charged to images is uncertain/);
     const j = sessionJson(L, []).confidence;
     assert.equal(j.lowConfidence, true);
+    assert.equal(j.imageLowConfidence, true);
+    assert.equal(j.imagesOfUnknownSize, 36);
     assert.ok(j.imagesOfUnknownSizeShare >= 0.1 && j.imageShare >= j.imagesOfUnknownSizeShare);
+    assert.ok(j.imagesOfUnknownSizeMaxShare > j.imagesOfUnknownSizeShare);
   }
-  // one or two such images are too few to measure: they stay at the default size
-  const few = await gen([{ k: 'prompt', chars: 300, imgs: [2400] }, ...browser(1, () => 1196).filter((x) => !x.imgs).slice(0, 30), { k: 'prompt', chars: 300, imgs: [2400] }, { k: 'end', chars: 300 }]);
-  assert.equal(few.L.calibration.imageGuessJumps.std, 0);
-  assert.equal(few.L.calibration.imageGuess.std, DEFAULT_IMAGE_TOKENS.std);
+});
+
+/** 60 shell outputs on `model`, with a screenshot of no readable size (true cost `tok`) every tenth call. */
+function fewShots(seed, model, tok) {
+  const r = rng(seed);
+  const steps = [{ k: 'prompt', chars: 400 }];
+  for (let i = 0; i < 60; i++) {
+    if (i % 10 === 9) steps.push({ k: 'tool', name: 'mcp__playwright__browser_take_screenshot', input: {}, chars: 60, dens: 0.3, label: SHOT, imgs: [tok] });
+    else steps.push({ k: 'tool', name: 'Bash', input: { command: 'npm test' }, chars: Math.round(1000 + 6000 * r()), dens: 0.28, label: 'Shell: npm test' });
+    if (i % 8 === 7) steps.push({ k: 'end', chars: 300 }, { k: 'prompt', chars: 300 });
+  }
+  steps.push({ k: 'end', chars: 300 });
+  return gen(steps, { model });
+}
+
+test('the image note is judged at the most one image can cost on the tier, so a low default cannot keep it quiet', async () => {
+  // Opus 4.8: six 4,000-token screenshots are ~14% of input, but only ~4% at the default size; at
+  // the high tier's 4,784 they could be ~16%, so the note fires
+  const opus = await fewShots(1, 'claude-opus-4-8', 4000);
+  const o = opus.L.confidence;
+  assert.equal(o.guessedImageCount, 6);
+  assert.ok(o.guessedImageShare < 0.06, `charged ${o.guessedImageShare}`);
+  assert.ok(o.guessedImageMaxShare >= 0.12 && o.guessedImageMaxShare < 0.2, `could be ${o.guessedImageMaxShare}`);
+  assert.equal(o.imageNote, true);
+  assert.match(footer(opus.L), /Low confidence: 6 images have no size in the transcript/);
+  // Sonnet 4.6: the same six screenshots can cost at most 1,568 each, under 10% of input: no note
+  const sonnet = await fewShots(1, 'claude-sonnet-4-6', 1500);
+  const so = sonnet.L.confidence;
+  assert.equal(so.guessedImageCount, 6);
+  assert.ok(so.guessedImageMaxShare > 0.05 && so.guessedImageMaxShare < 0.1, `could be ${so.guessedImageMaxShare}`);
+  assert.equal(so.imageNote, false);
+  assert.doesNotMatch(footer(sonnet.L), /Low confidence/);
+  assert.equal(sessionJson(sonnet.L, []).confidence.imageLowConfidence, false);
+});
+
+test('two pasted screenshots of unknown size on Opus 4.8: the excess above the bar is found, and no image note (R8-L1)', async () => {
+  // README: two 4,200-token screenshots in a plain Opus 4.8 session (80 tool calls, pasted at turns
+  // 3 and 9) had 35% to 47% of their tokens found as hidden content, 64% to 76% counting the 1,196
+  // each is charged as (seeds 1-6, and with the screenshots at turns 2 and 12)
+  for (const seed of [1, 3]) {
+    const base = tmp('bw-img2-');
+    const home = join(base, 'home'), cwd = join(base, 'app');
+    mkdirSync(cwd, { recursive: true });
+    const g = gen7({ home, cwd, model: 'claude-opus-4-8', steps: session({ seed, n: 80, cwd, model: 'claude-opus-4-8', promptAt: { 3: { imgs: [4200] }, 9: { imgs: [4200] } } }) });
+    const L = attribute(await parseClaudeSession(g.file));
+    assert.equal(L.totals.all, g.total);
+    const found = hiddenOf(L) / g.truth.docs;
+    const counted = (hiddenOf(L) + L.confidence.media) / g.truth.docs;
+    assert.ok(found > 0.33 && found < 0.49, `seed ${seed}: ${found.toFixed(3)} found`);
+    assert.ok(counted > 0.62 && counted < 0.78, `seed ${seed}: ${counted.toFixed(3)} found or counted`);
+    assert.equal(L.confidence.guessedImageCount, 2);
+    assert.equal(L.confidence.imageNote, false);
+  }
+});
+
+test('a tokenizer switch with images of unknown size in context is not measured, and the footer says so (R8-M2)', async () => {
+  // nine screenshots with no size in the data on Sonnet 4.6, then a /model switch to Opus 4.8 while
+  // they are in context: the switch is not measured, and the published 1.3 is used (round8.test.js
+  // has the same case with the screenshots' real cost changing with the tier)
+  const r = rng(2);
+  const steps = [{ k: 'prompt', chars: 300 }];
+  for (let i = 0; i < 60; i++) {
+    if (i === 30) steps.push({ k: 'model', model: 'claude-opus-4-8' });
+    if (i < 28 && i % 3 === 1) steps.push({ k: 'tool', name: 'mcp__playwright__browser_take_screenshot', input: {}, chars: 60, dens: 0.3, label: SHOT, imgs: [1560] });
+    else steps.push({ k: 'tool', name: 'Bash', input: { command: 'npm test' }, chars: Math.round(1000 + 5000 * r()), dens: 0.28, label: 'Shell: npm test' });
+    if (i % 7 === 6) steps.push({ k: 'end', chars: 300 }, { k: 'prompt', chars: 300 });
+  }
+  steps.push({ k: 'end', chars: 300 });
+  const { L } = await gen(steps);
+  const c = L.calibration;
+  assert.equal(c.tokenizerSwitches, 0);
+  assert.equal(c.tokenizerSwitchesSkipped, 1);
+  assert.equal(c.tokenizerSwitchesSkippedDoc, 1);
+  assert.equal(c.tokenizerRatio, 1.3);
+  assert.match(footer(L), /taken to use 1\.30x the tokens for the same content \(the published ratio; the one switch came with or after a PDF or image whose real size the transcript does not show/);
 });
 
 // ---------------------------------------------------------------- the rate note, end to end (R7-L2)
@@ -283,29 +364,6 @@ test('a big screenshot of known size is flagged as a big output by its token cos
   const f = detectAll(L, { bigTokens: 4000 }).find((x) => x.id === 'big:mcp_out|playwright:browser_take_screenshot');
   assert.ok(f, 'screenshots flagged');
   assert.match(f.title, /~4\.8k per call/);
-});
-
-test('images of unknown size are never sized above what one image can cost on the tier', async () => {
-  // Sonnet 4.6 (standard tier, at most 1,568 tokens an image), but each screenshot arrives with
-  // 2,600 tokens: the rest is something else, found as hidden content
-  const { L } = await gen(browser(1, () => 2600));
-  assert.equal(L.calibration.imageGuess.std, 1568);
-  assert.ok(L.calibration.imageGuessJumps.std >= 30);
-});
-
-test('images of unknown size are measured only where they arrive alone, not next to a PDF', async () => {
-  const steps = [];
-  const r = rng(4);
-  // seven turns, each opening with a screenshot: three alone that can be measured (turns 2, 4 and
-  // 6; turn 0 has no request before it), and three with a 10-page PDF
-  for (let t = 0; t < 7; t++) {
-    steps.push({ k: 'prompt', chars: 300, imgs: [1196], ...(t % 2 ? { pdf: { pages: 10, perPage: 2000 } } : {}) });
-    for (let j = 0; j < 5; j++) steps.push({ k: 'tool', name: 'Bash', input: { command: 'npm test' }, chars: Math.round(1000 + 5000 * r()), dens: 0.28, label: 'Shell: npm test' });
-    steps.push({ k: 'end', chars: 300 });
-  }
-  const { L } = await gen(steps);
-  assert.equal(L.calibration.imageGuessJumps.std, 3);
-  assert.ok(Math.abs(L.calibration.imageGuess.std / 1196 - 1) < 0.1, `sized at ${L.calibration.imageGuess.std}`);
 });
 
 test('images in context at a tokenizer switch are taken off before the ratio is measured', async () => {

@@ -1,17 +1,16 @@
 // Text and JSON output.
 import { basename } from 'node:path';
-import { catName, RATE_SHIFT_NOTE } from './attribute.js';
-import { DEFAULT_SIZE } from './images.js';
+import { catName, RATE_SHIFT_NOTE, IMAGE_NOTE } from './attribute.js';
+import { DEFAULT_SIZE, MAX_IMAGE_TOKENS } from './images.js';
 import { fmtTokens, fmtDuration, pct, plural, findMisses, maxOf } from './patterns.js';
 import { clean } from './session.js';
 
 const SPARK = '▁▂▃▄▅▆▇█';
 // footer notes: input spread over visible causes because it could not be told apart (share of
-// input), and input charged to images whose size the transcript does not give (share of input).
-// The rate note's bar is decided in src/attribute.js (confidence.rateNote).
+// input). The rate note's and the image note's bars are decided in src/attribute.js
+// (confidence.rateNote, confidence.imageNote).
 export const SPREAD_NOTE = 0.05;
-export const IMAGE_NOTE = 0.1;
-export { RATE_SHIFT_NOTE };
+export { RATE_SHIFT_NOTE, IMAGE_NOTE };
 
 export function makeStyle(color) {
   const w = (code) => (s) => (color ? `\x1b[${code}m${s}\x1b[0m` : String(s));
@@ -179,10 +178,9 @@ function renderFooter(lines, L, opts, st) {
   if (cf && cf.rateNote && cf.cleanK) {
     notes.push(`Low confidence in the fitted rate: ${(1 / c.k).toFixed(1)} chars/token, against ${(1 / cf.cleanK).toFixed(1)} on the requests before any PDF or image was in context, a bigger gap than the mix of content there explains. The content after that point may be ${c.k > cf.cleanK ? 'denser' : 'less dense'} than the content before it (code, logs, JSON and prose differ), or something the ${where} does not show may have moved the rate; either way, the shares of content on either side of that point are less certain.`);
   }
-  if (cf && (cf.guessedImageShare || 0) >= IMAGE_NOTE) {
-    const g = c.imageGuess && c.imageGuess[c.imageScheme];
-    const n = c.imageGuessJumps ? c.imageGuessJumps[c.imageScheme] : 0;
-    notes.push(`Low confidence: ${pct(cf.guessedImages, L.totals.input)} of input is images whose size the ${where} does not give (the image data is missing or unreadable). ${n ? `They were sized from the jumps in reported input where ${n} of them arrived: ~${fmtTokens(g)} tokens each, the same for all.` : `Each was counted as a ${DEFAULT_SIZE.join('x')} screenshot (~${fmtTokens(g)} tokens); there were too few arriving on their own to measure.`} Real images differ in size, so the causes they came with are less certain.`);
+  if (cf && cf.imageNote) {
+    const n = cf.guessedImageCount;
+    notes.push(`Low confidence: ${n} ${n === 1 ? 'image has' : 'images have'} no size in the ${where} (the image data is missing or unreadable). Each was counted as a ${DEFAULT_SIZE.join('x')} screenshot (~${fmtTokens(c.imageGuess[c.imageScheme])} tokens), ${pct(cf.guessedImages, L.totals.input)} of input; at the most one image can cost on this model (~${fmtTokens(MAX_IMAGE_TOKENS[c.imageScheme])} tokens) ${n === 1 ? 'it' : 'they'} would be ${pct(cf.guessedImagesMax, L.totals.input)}. So the share charged to images is uncertain, and so are the shares of the causes they came with.`);
   }
   notes.push(`Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the ${where} at ${(1 / c.k).toFixed(1)} chars/token (${c.method === 'fit' ? 'fitted to this session' : 'default'}${cf && cf.media > 0 ? '; images and PDFs are counted in tokens' : ''}) and scaled so each request adds up to its reported total.`);
   if (c.tokenizerRatio) notes.push(`This session used both Claude tokenizers (Claude 4.7 and later, and Sonnet 4.6 and earlier). Requests on the newer one were taken to use ${c.tokenizerRatio.toFixed(2)}x the tokens for the same content (${c.tokenizerSwitches ? `measured at ${c.tokenizerSwitches} ${c.tokenizerSwitches === 1 ? 'switch' : 'switches'}` : c.tokenizerSwitchesSkipped ? `the published ratio; ${c.tokenizerSwitchesSkipped === 1 ? 'the one switch' : 'every switch'} ${c.tokenizerSwitchesSkippedDoc === c.tokenizerSwitchesSkipped ? 'came with or after a PDF or image whose real size the transcript does not show' : 'came with or after content the transcript does not show'}, so ${c.tokenizerSwitchesSkipped === 1 ? 'it' : 'they'} could not be measured, and any difference from the published ratio is counted with that content` : 'the published ratio; no switch to measure'}).`);
@@ -266,8 +264,10 @@ export function sessionJson(L, findings) {
       tokensPerCharWithoutDocuments: L.confidence.cleanK ? +L.confidence.cleanK.toFixed(4) : null,
       rateShift: +(L.confidence.rateShift || 0).toFixed(4), rateShiftStdError: +(L.confidence.rateShiftSE || 0).toFixed(4), rateLowConfidence: !!L.confidence.rateNote,
       imageInput: Math.round(L.confidence.media || 0), imageShare: +(L.confidence.mediaShare || 0).toFixed(4),
+      imagesOfUnknownSize: L.confidence.guessedImageCount || 0,
       imagesOfUnknownSizeInput: Math.round(L.confidence.guessedImages || 0), imagesOfUnknownSizeShare: +(L.confidence.guessedImageShare || 0).toFixed(4),
-      lowConfidence: L.confidence.hiddenShare >= 0.05 || (L.confidence.spreadShare || 0) >= SPREAD_NOTE || !!L.confidence.rateNote || (L.confidence.guessedImageShare || 0) >= IMAGE_NOTE,
+      imagesOfUnknownSizeMaxShare: +(L.confidence.guessedImageMaxShare || 0).toFixed(4), imageLowConfidence: !!L.confidence.imageNote,
+      lowConfidence: L.confidence.hiddenShare >= 0.05 || (L.confidence.spreadShare || 0) >= SPREAD_NOTE || !!L.confidence.rateNote || !!L.confidence.imageNote,
     },
     causes: L.causes.filter((c) => c.tokens > 0).map((c) => causeJson(c, L.totals.all)),
     findings: findings.map(({ id, kind, tokens, title, lines, fix }) => ({ id, kind, tokens: Math.round(tokens), title, details: lines, fix })),
