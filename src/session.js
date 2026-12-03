@@ -62,6 +62,9 @@ export function makeItem(s, item) {
     command: item.command ?? null,
     server: item.server ?? null,
     deferred: item.deferred ?? false,
+    // characters that stand for image or document blocks (a fixed placeholder each): their real
+    // size is not in the transcript, so a jump in reported input next to them is likely theirs
+    docChars: Math.max(0, item.docChars | 0),
   });
   return s.items.length - 1;
 }

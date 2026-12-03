@@ -149,7 +149,16 @@ export const IMAGE_CHARS = 6400;
 const MAX_DEPTH = 64;
 
 export function contentChars(content) {
-  let total = 0;
+  return measureContent(content).chars;
+}
+
+/**
+ * Characters of a content value, plus how many of them are image/document placeholders and which
+ * tools it loads by tool search (tool_reference blocks).
+ */
+export function measureContent(content) {
+  let total = 0, docChars = 0;
+  const toolRefs = [];
   const stack = [content, 0];
   while (stack.length) {
     const depth = stack.pop();
@@ -171,6 +180,7 @@ export function contentChars(content) {
       case 'image':
       case 'document':
         total += IMAGE_CHARS;
+        docChars += IMAGE_CHARS;
         break;
       case 'thinking':
         total += typeof v.thinking === 'string' ? v.thinking.length : 0;
@@ -178,9 +188,12 @@ export function contentChars(content) {
       case 'redacted_thinking':
         total += typeof v.data === 'string' ? v.data.length : 0;
         break;
-      case 'tool_reference':
-        total += String(v.tool_name || v.name || '').length;
+      case 'tool_reference': {
+        const name = String(v.tool_name || v.name || '');
+        total += name.length;
+        if (name) toolRefs.push(name);
         break;
+      }
       case 'tool_use':
       case 'server_tool_use':
         total += safeLen(v.input) + String(v.name || '').length;
@@ -192,7 +205,7 @@ export function contentChars(content) {
         total += safeLen(v);
     }
   }
-  return total;
+  return { chars: total, docChars, toolRefs };
 }
 
 export function blockChars(b) {
@@ -263,6 +276,7 @@ class ClaudeParser {
     this.sidechains = new Map(); // agentId -> ClaudeParser (old-style in-file sidechains)
     this.agentLinks = new Map(); // agentId -> {description, toolUseId}
     this.currentShape = null;
+    this.toolDefs = new Map(); // tool name -> full definition size, for tools loaded by tool search
   }
 
   handle(o) {
@@ -338,6 +352,10 @@ class ClaudeParser {
         // https://code.claude.com/docs/en/mcp ("Scale with MCP tool search").
         const deferred = t.defer_loading === true;
         const chars = deferred ? name.length + 16 : safeLen(t);
+        if (deferred) {
+          const { defer_loading: _, ...def } = t;
+          this.toolDefs.set(name, safeLen(def));
+        }
         if (mcp) idx.push(makeItem(s, { cat: 'mcp_tools', group: mcp.server, label: `MCP tool definitions: ${mcp.server}`, chars, ts, server: mcp.server, tool: name, deferred }));
         else idx.push(makeItem(s, { cat: 'tools', group: 'built-in', label: 'Built-in tool definitions', chars, ts, tool: name, deferred }));
       }
@@ -441,7 +459,10 @@ class ClaudeParser {
       if (!b || typeof b !== 'object') continue;
       if (b.type === 'tool_result') this.toolResult(b, o, ts);
       else if (b.type === 'text') this.userText(b.text || '', o, ts);
-      else pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages (text, images, pastes)', chars: blockChars(b), ts });
+      else {
+        const m = measureContent(b);
+        pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages (text, images, pastes)', chars: m.chars, docChars: m.docChars, ts });
+      }
     }
   }
 
@@ -462,9 +483,10 @@ class ClaudeParser {
     const use = this.toolUses.get(b.tool_use_id) || { name: '(unknown tool)', input: {} };
     const name = use.name;
     const input = use.input || {};
-    const chars = contentChars(b.content);
+    const m = measureContent(b.content);
+    const chars = m.chars;
     const mcp = mcpServerOf(name);
-    const base = { chars, ts, tool: name };
+    const base = { chars, docChars: m.docChars, ts, tool: name };
     if (name === 'Read' || name === 'NotebookRead') {
       const p = shortPath(input.file_path || input.notebook_path || '(file)', s.cwd);
       pushItem(s, { ...base, cat: 'read', group: p, label: `Read ${p}`, path: p });
@@ -488,6 +510,18 @@ class ClaudeParser {
       pushItem(s, { ...base, cat: 'mcp_out', group: `${mcp.server}:${mcp.tool}`, label: `MCP output: ${mcp.server} ${mcp.tool}`, server: mcp.server });
     } else {
       pushItem(s, { ...base, cat: 'other_tool', group: name, label: `Tool output: ${name}` });
+    }
+    // Tool search returns tool_reference blocks, which the API expands inline into each tool's full
+    // definition, and loaded definitions "count as input tokens like any other tool definition"
+    // (https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool). The full
+    // definition is in the recorded request shape (deferred tools are recorded in full), so it is
+    // charged here, to its MCP server, at the point it entered the conversation.
+    for (const ref of m.toolRefs) {
+      const size = this.toolDefs.get(ref);
+      if (!size) continue; // no recorded shape: the definition stays unseen
+      const srv = mcpServerOf(ref);
+      if (srv) pushItem(s, { cat: 'mcp_tools', group: srv.server, label: `MCP tool definitions: ${srv.server}`, chars: size, ts, server: srv.server, tool: ref, deferred: true });
+      else pushItem(s, { cat: 'tools', group: 'built-in', label: 'Built-in tool definitions', chars: size, ts, tool: ref, deferred: true });
     }
   }
 

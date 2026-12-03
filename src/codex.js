@@ -29,9 +29,10 @@
 // events are skipped while the replay lasts. The replay rule is codeburn's
 // (docs/providers/codex.md, "Forks and replayed history"; CHANGELOG 0.9.25): events stamped before
 // the child's session_meta are replay, and so is a re-stamped burst right after it, each event
-// within one second of the previous one. Cumulative token_count snapshots are also keyed by
-// <parent or own id>:<totals>, so an exact replay that escapes the burst rule is still counted
-// once when several rollouts are read together (--days).
+// within one second of the previous one. A cumulative snapshot lower than the highest replayed one
+// also ends the replay (the parent's totals only grow, so it is the child's own). Cumulative
+// token_count snapshots are also keyed by <parent or own id>:<totals>, so an exact replay that
+// escapes the burst rule is still counted once when several rollouts are read together (--days).
 
 import { readdirSync, statSync } from 'node:fs';
 import { join, basename } from 'node:path';
@@ -107,6 +108,15 @@ export async function codexSessionMeta(path) {
   return metaInfo(first && first.type === 'session_meta' ? first.payload : null);
 }
 
+const IMAGE_CHARS = 6400; // same placeholder as the Claude reader (src/claude.js)
+
+function imageChars(content) {
+  if (!Array.isArray(content)) return 0;
+  let n = 0;
+  for (const c of content) if (c && (c.type === 'input_image' || c.type === 'image')) n += IMAGE_CHARS;
+  return n;
+}
+
 function textChars(content) {
   if (typeof content === 'string') return content.length;
   if (!Array.isArray(content)) return 0;
@@ -115,7 +125,7 @@ function textChars(content) {
     if (!c) continue;
     if (typeof c === 'string') n += c.length;
     else if (typeof c.text === 'string') n += c.text.length;
-    else if (c.type === 'input_image' || c.type === 'image') n += 6400;
+    else if (c.type === 'input_image' || c.type === 'image') n += IMAGE_CHARS;
   }
   return n;
 }
@@ -202,7 +212,7 @@ export async function parseCodexSession(path, opts = {}) {
     const ts = o.timestamp ?? null;
     if (ts) touchTime(s, ts);
     const p = o.payload && typeof o.payload === 'object' ? o.payload : {};
-    const replayed = o.type !== 'session_meta' && inReplay(ts);
+    let replayed = o.type !== 'session_meta' && inReplay(ts);
     switch (o.type) {
       case 'session_meta': {
         if (!s.id && p.id) s.id = String(p.id);
@@ -260,6 +270,16 @@ export async function parseCodexSession(path, opts = {}) {
         itemsSinceCount = false;
         // a cumulative snapshot identifies one response of one thread family across rollouts
         const key = tot[0] === 'T' ? `codex:${s.parentId || s.id || path}:${tot.slice(1)}` : null;
+        // The parent's cumulative totals never go down, so a snapshot below the highest replayed one
+        // is the child's own usage starting from zero, whatever its timestamp says (a clock that
+        // stepped back can stamp it before session_meta). That ends the replay.
+        const tt = info.total_token_usage ? Number(info.total_token_usage.total_tokens) : NaN;
+        if (replayed && replay && Number.isFinite(tt)) {
+          if (replay.maxTotal != null && tt < replay.maxTotal) {
+            replay = null;
+            replayed = false;
+          } else replay.maxTotal = Math.max(replay.maxTotal ?? 0, tt);
+        }
         if (replayed) {
           s.replayedCalls++;
           return;
@@ -279,6 +299,7 @@ export async function parseCodexSession(path, opts = {}) {
     switch (p.type) {
       case 'message': {
         const chars = textChars(p.content);
+        const docChars = imageChars(p.content);
         if (p.role === 'assistant') {
           markOutput();
           pushItem(s, { cat: 'reply', group: 'replies', label: 'Model replies and thinking kept in context', chars, ts });
@@ -289,7 +310,7 @@ export async function parseCodexSession(path, opts = {}) {
             pushItem(s, { cat: 'instructions', group: agentsMd ? 'AGENTS.md' : 'reminders', label: agentsMd ? 'AGENTS.md and other instruction files' : 'System reminders and injected context', chars, ts });
           } else {
             s.timeline.push({ t: 'prompt', ts });
-            pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages (text, images, pastes)', chars, ts });
+            pushItem(s, { cat: 'prompt', group: 'prompts', label: 'Your messages (text, images, pastes)', chars, docChars, ts });
           }
         }
         return;
@@ -325,6 +346,7 @@ export async function parseCodexSession(path, opts = {}) {
         const call = calls.get(p.call_id) || { name: p.name || '(unknown tool)', args: {} };
         const out = p.output;
         let chars = typeof out === 'string' ? out.length : Array.isArray(out) ? textChars(out) : out ? JSON.stringify(out).length : 0;
+        const docChars = imageChars(out);
         const name = call.name;
         const cmd = call.args.command ?? call.args.cmd ?? null;
         const mcp = mcpServerOf(name) || (p.type === 'mcp_tool_call_output' ? { server: String(p.server || name).split('__')[0], tool: name } : null);
@@ -332,15 +354,15 @@ export async function parseCodexSession(path, opts = {}) {
           const rp = shellReadPath(cmd);
           if (rp) {
             const path = shortPath(rp, s.cwd);
-            pushItem(s, { cat: 'read', group: path, label: `Read ${path}`, chars, ts, tool: name, path });
+            pushItem(s, { cat: 'read', group: path, label: `Read ${path}`, chars, docChars, ts, tool: name, path });
           } else {
             const lbl = commandLabel(cmd);
-            pushItem(s, { cat: 'shell', group: lbl, label: `Shell: ${lbl}`, chars, ts, tool: name, command: Array.isArray(cmd) ? cmd.join(' ') : String(cmd) });
+            pushItem(s, { cat: 'shell', group: lbl, label: `Shell: ${lbl}`, chars, docChars, ts, tool: name, command: Array.isArray(cmd) ? cmd.join(' ') : String(cmd) });
           }
         } else if (mcp) {
-          pushItem(s, { cat: 'mcp_out', group: `${mcp.server}:${mcp.tool}`, label: `MCP output: ${mcp.server} ${mcp.tool}`, chars, ts, tool: name, server: mcp.server });
+          pushItem(s, { cat: 'mcp_out', group: `${mcp.server}:${mcp.tool}`, label: `MCP output: ${mcp.server} ${mcp.tool}`, chars, docChars, ts, tool: name, server: mcp.server });
         } else {
-          pushItem(s, { cat: 'other_tool', group: name, label: `Tool output: ${name}`, chars, ts, tool: name });
+          pushItem(s, { cat: 'other_tool', group: name, label: `Tool output: ${name}`, chars, docChars, ts, tool: name });
         }
         return;
       }
