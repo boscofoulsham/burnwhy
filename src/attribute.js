@@ -610,6 +610,7 @@ export function attribute(s, opts = {}) {
   // images whose size the transcript did not give (counted at the default size); guessedMax is what
   // those images would be at the most one image can cost on each request's tier
   let media = 0, guessed = 0, guessedMax = 0;
+  const guessedSchemes = new Set(); // the pricing schemes of the requests that carried them
   const guess = DEFAULT_IMAGE_TOKENS;
 
   // pass 1: context size of each request
@@ -705,7 +706,10 @@ export function attribute(s, opts = {}) {
     }
     const wRate = rate ? (c.write5m + c.write1h > 0 ? (c.write5m * rate.write5m + c.write1h * rate.write1h) / (c.write5m + c.write1h) : rate.write5m) : 0;
     const write = c.write5m + c.write1h;
-    if (!r.side && r.g > 0) guessedMax += Math.min(T, r.g * MAX_IMAGE_TOKENS[r.sc]);
+    if (!r.side && r.g > 0) {
+      guessedMax += Math.min(T, r.g * MAX_IMAGE_TOKENS[r.sc]);
+      guessedSchemes.add(r.sc);
+    }
     if (r.side) {
       // advisor and server-side compaction sub-inferences read their own copy of the context;
       // we only know their totals
@@ -976,6 +980,7 @@ export function attribute(s, opts = {}) {
     guessed += sl.confidence.guessedImages;
     guessedMax += sl.confidence.guessedImagesMax;
     guessedCount += sl.confidence.guessedImageCount;
+    for (const sc of sl.confidence.guessedImageSchemes) guessedSchemes.add(sc);
     priced += sl.pricing.priced;
     unpriced += sl.pricing.unpriced;
     for (const m of sl.pricing.unpricedModels) unpricedModels.add(m);
@@ -1020,6 +1025,7 @@ export function attribute(s, opts = {}) {
       // input they would take at the most one image can cost (the note is judged on that)
       guessedImageCount: guessedCount,
       guessedImages: guessed, guessedImageShare: totals.input > 0 ? guessed / totals.input : 0,
+      guessedImageSchemes: SCHEMES.filter((sc) => guessedSchemes.has(sc)),
       guessedImagesMax: guessedMax, guessedImageMaxShare: totals.input > 0 ? guessedMax / totals.input : 0,
       imageNote: totals.input > 0 && guessedMax / totals.input >= IMAGE_NOTE,
     },

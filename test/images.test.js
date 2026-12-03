@@ -289,6 +289,10 @@ test('a tokenizer switch with images of unknown size in context is not measured,
   assert.equal(c.tokenizerSwitchesSkipped, 1);
   assert.equal(c.tokenizerSwitchesSkippedDoc, 1);
   assert.equal(c.tokenizerRatio, 1.3);
+  // the images were carried on both tiers: the note gives both bounds
+  assert.deepEqual(L.confidence.guessedImageSchemes, ['std', 'high']);
+  assert.equal(L.confidence.imageNote, true);
+  assert.match(footer(L), /at the most one image can cost on each request's model \(~1\.6k or ~4\.8k tokens\) they would be/);
   assert.match(footer(L), /taken to use 1\.30x the tokens for the same content \(the published ratio; the one switch came with or after a PDF or image whose real size the transcript does not show/);
 });
 
