@@ -298,12 +298,20 @@ class ClaudeParser {
     this.keep = null; // messages the last compaction keeps, waiting for its anchor line
     this.rewindBoundary = false; // a rewind marker to before the last compaction was just read
     this.boundaryOfRewind = false;
+    this.before = []; // the context as it was before each compaction (for a rewind to before one)
+    this.restore = null; // that context, cut at the rewind, waiting to see if a boundary follows
   }
 
   handle(o) {
     // messages a compaction keeps go back in right after its anchor (the summary); if the anchor
     // never comes, before the next line that is not it
     if (this.keep && o && typeof o === 'object' && typeof o.uuid === 'string' && o.uuid !== this.keep.anchor && !o.isCompactSummary) this.flushKeep();
+    // a rewind to before a compaction with no compact_boundary after it: the context it went back
+    // to is restored here
+    if (this.restore && o && typeof o === 'object' && typeof o.uuid === 'string') {
+      if (o.type === 'system' && o.subtype === 'compact_boundary') this.restore = null;
+      else this.applyRestore(o.timestamp ?? null);
+    }
     const tl = this.s.timeline.length;
     let rec = null;
     try {
@@ -364,10 +372,16 @@ class ClaudeParser {
   flushKeep() {
     const k = this.keep;
     this.keep = null;
+    // Kept messages keep their original parentUuid in the file; Claude Code's loader relinks the
+    // first one to the anchor (in memory only), so a later prompt that hangs off the anchor is a
+    // sibling of the first kept message. The tree here does the same, so a rewind to that message
+    // is recognised without the marker.
+    if (k.anchor && k.recs.length && this.tree.has(k.anchor)) k.recs[0].parent = k.anchor;
     for (const r of k.recs) {
       if (r.dead) r.dead = false; // listed as kept: it is in the context again
       this.ctx.push(r);
-      for (const i of r.items) this.s.timeline.push({ t: 'item', i });
+      // marked as kept: at the first request after the compaction they are not new content
+      for (const i of r.items) this.s.timeline.push({ t: 'item', i, kept: true });
     }
   }
 
@@ -405,6 +419,7 @@ class ClaudeParser {
     this.boundaryOfRewind = boundary && this.rewindBoundary === true;
     if (typeof o.uuid === 'string') this.rewindBoundary = false;
     if (boundary) {
+      if (this.ctx.length) this.before.push(this.ctx);
       this.ctx = [];
       this.keep = null;
       const m = o.compactMetadata && typeof o.compactMetadata === 'object' ? o.compactMetadata : {};
@@ -443,21 +458,53 @@ class ClaudeParser {
 
   rewindMarker(o) {
     if (this.keep) this.flushKeep();
-    const cut = typeof o.cutUuid === 'string' ? this.tree.get(o.cutUuid) : null;
+    this.restore = null;
+    const cut = typeof o.cutUuid === 'string' ? this.tree.get(o.cutUuid) || null : null;
+    const leaf = typeof o.leafUuid === 'string' ? this.tree.get(o.leafUuid) || null : null;
     let at = cut ? this.ctx.indexOf(cut) : -1;
-    if (at < 0) {
-      // no cut message in the context: cut after the last message kept
-      const leaf = typeof o.leafUuid === 'string' ? this.tree.get(o.leafUuid) : null;
-      const j = leaf ? this.ctx.indexOf(leaf) : -1;
-      if (j >= 0) at = j + 1;
+    const j = leaf ? this.ctx.indexOf(leaf) : -1;
+    if (at < 0 && j >= 0) {
+      // no cut message in the context: cut after the last message kept. When the marker names the
+      // cut message and it is already out of the context (Claude Code writes the same marker again
+      // after the boundary of a rewind to before a compaction), only what was written after it goes.
+      at = cut ? this.ctx.findIndex((L, x) => x > j && L.no >= cut.no) : j + 1;
+      if (at >= 0 && at < this.ctx.length) this.cut(at);
+      return;
     }
-    if (at >= 0 && at < this.ctx.length) this.cut(at);
-    else if (at < 0 && (cut || (typeof o.leafUuid === 'string' && this.tree.has(o.leafUuid)))) {
-      // a rewind to before the last compaction: Claude Code writes a new compact_boundary next,
-      // which keeps the rest of the conversation (handled as kept messages); it is this rewind,
-      // not another compaction
-      this.s.rewinds++;
-      this.rewindBoundary = true;
+    if (at >= 0) {
+      if (at < this.ctx.length) this.cut(at);
+      return;
+    }
+    if (!cut && !leaf) return;
+    // A rewind to before the last compaction. It is this rewind, not another compaction. In cloud
+    // sessions (CLAUDE_CODE_REMOTE) Claude Code writes a new compact_boundary next that keeps the
+    // rest of the conversation (handled as kept messages), then the same marker again; elsewhere
+    // nothing follows, and the context is the one before the compaction, up to the rewind.
+    this.s.rewinds++;
+    this.rewindBoundary = true;
+    for (let b = this.before.length - 1; b >= 0; b--) {
+      const prev = this.before[b];
+      const c = cut ? prev.indexOf(cut) : -1;
+      const l = leaf ? prev.indexOf(leaf) : -1;
+      if (c < 0 && l < 0) continue;
+      this.restore = prev.slice(0, c >= 0 ? c : l + 1);
+      break;
+    }
+  }
+
+  /** Puts back the context a rewind to before a compaction went back to (no boundary followed). */
+  applyRestore(ts) {
+    const recs = this.restore;
+    this.restore = null;
+    this.rewindBoundary = false;
+    this.before.push(this.ctx);
+    this.ctx = [];
+    const ev = { t: 'compact', ts, preTokens: 0, trigger: null, rewind: true };
+    this.s.timeline.push(ev);
+    for (const r of recs) {
+      r.dead = false;
+      this.ctx.push(r);
+      for (const i of r.items) this.s.timeline.push({ t: 'item', i, kept: true });
     }
   }
 
@@ -486,7 +533,8 @@ class ClaudeParser {
     const drop = [];
     for (const L of after) {
       const par = L.parent ? this.tree.get(L.parent) : null;
-      if (L.dead || L.prompt || (par && par.no > P.no && gone.has(par.uuid))) {
+      // (by context position, not file order: messages a compaction kept were written before it)
+      if (L.dead || L.prompt || (par && gone.has(par.uuid))) {
         gone.add(L.uuid);
         if (!L.dead) {
           L.dead = true;

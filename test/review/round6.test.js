@@ -166,7 +166,7 @@ test('round6: a PDF in the first message after a compaction that keeps messages 
 // R6-L2. Without the marker (builds before 2.1.335), a rewind to the first message a compaction kept
 // is not recognised: kept rows keep their original parentUuid (Claude Code relinks the first one to
 // the anchor only in memory, oxr), so the abandoned prompt does not hang off the new prompt's parent.
-test('round6: without the marker, a rewind to the first kept message is found', { todo: 'R6-L2' }, async () => {
+test('round6: without the marker, a rewind to the first kept message is found', async () => {
   const r = await gen(steps5({ turn: { 3: [mk('k')], 5: [{ k: 'compact', keep: 'k' }], 7: [{ k: 'rewind', to: 'k', marker: false }] }, at: { 13: [log] } }));
   assert.equal(r.s.rewinds, 1);
   close(r, 'first kept, no marker');
@@ -178,13 +178,13 @@ test('round6: without the marker, a rewind to the first kept message is found', 
 // rewind. (b) The new boundary is only written when iC() (CLAUDE_CODE_REMOTE) holds; with the marker
 // alone, the context stays as it was before the rewind (summary charged 3.6x). Whether a local
 // session can rewind above a compaction at all is not confirmed.
-test('round6: a second marker after the boundary of a rewind above a compaction changes nothing', { todo: 'R6-L3' }, async () => {
+test('round6: a second marker after the boundary of a rewind above a compaction changes nothing', async () => {
   const r = await gen(steps5({ turn: { 3: [{ k: 'attach', type: 'hook_additional_context', chars: 3000 }, mk('a')], 4: [{ k: 'compact' }], 6: [{ k: 'rewind', to: 'a', cloud: 'twice' }] } }));
   assert.equal(r.s.rewinds, 1);
   close(r, 'cloud, twice, attachment before the cut');
 });
 
-test('round6: a marker-only rewind above a compaction restores the context', { todo: 'R6-L3' }, async () => {
+test('round6: a marker-only rewind above a compaction restores the context', async () => {
   const r = await gen(steps5({ turn: { 3: [mk('a')], 4: [{ k: 'compact' }], 6: [{ k: 'rewind', to: 'a' }] } }));
   assert.equal(r.s.rewinds, 1);
   close(r, 'marker only');
