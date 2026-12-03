@@ -137,30 +137,47 @@ test('round4: a tokenizer switch only across a compaction uses the published 1.3
   }
 });
 
-// R4-L1: the README says that when the only in-segment switch comes with an image or document,
+// R4-L1: the README said that when the only in-segment switch comes with an image or document,
 // "the published 1.3 is used and any difference is spread over visible content". The difference
 // actually goes into the document's step: at a true ratio of 1.1 the step absorbs it (124% of a
 // 10-page PDF is charged to "not shown", Opus 4.8 -> Sonnet 4.6), or eats the PDF (a 5-page PDF
 // at Sonnet 4.6 -> Opus 4.8 is not found at all).
-test('round4: a PDF that arrives with the only tokenizer switch is found, and no more than the PDF is charged to it',
-  { todo: 'R4-L1: the tokenizer difference lands in the document step, not on visible content' },
-  async () => {
-    const a = await gen({ model: OPUS48, mult: 1.1, steps: at({ 20: [{ k: 'model', model: SONNET46, mult: 1 }, { k: 'pdf', pages: 10 }] }) });
-    const fa = hiddenOf(a.L) / a.g.truth.PDF;
-    const b = await gen({ steps: at({ 20: [{ k: 'model', model: OPUS48, mult: 1.1 }, { k: 'pdf', pages: 5 }] }) });
-    const fb = hiddenOf(b.L) / b.g.truth.PDF;
-    assert.ok(fa <= 1.02 && fb >= 0.3, `Opus->Sonnet 10 pages: ${(100 * fa).toFixed(0)}% of the PDF charged hidden; Sonnet->Opus 5 pages: ${(100 * fb).toFixed(0)}% found`);
-  });
+// Builder: not fixable from the transcript. That switch has two unknowns (the document's real size
+// and the tokenizer ratio) and one observation (the jump in reported input); no other request has
+// both tokenizers on the same content. Documented in Limits, and the footer now says so for the
+// session in question. This test locks the documented behaviour.
+test('round4: a PDF that arrives with the only tokenizer switch: the published ratio is used and the report says the difference is counted with the PDF (R4-L1, documented limit)', async () => {
+  const a = await gen({ model: OPUS48, mult: 1.1, steps: at({ 20: [{ k: 'model', model: SONNET46, mult: 1 }, { k: 'pdf', pages: 10 }] }) });
+  assert.equal(a.L.calibration.tokenizerRatio, 1.3);
+  assert.equal(a.L.calibration.tokenizerSwitches, 0);
+  assert.equal(a.L.calibration.tokenizerSwitchesSkipped, 1);
+  // with the published ratio right, the PDF is found as usual
+  const c = await gen({ model: OPUS48, mult: 1.3, steps: at({ 20: [{ k: 'model', model: SONNET46, mult: 1 }, { k: 'pdf', pages: 10 }] }) });
+  const fc = hiddenOf(c.L) / c.g.truth.PDF;
+  assert.ok(fc > 0.6 && fc <= 1.02, `true ratio 1.3: ${(100 * fc).toFixed(0)}% found`);
+  const text = run([], { home: a.home, cwd: a.cwd }).out;
+  assert.match(text, /the one switch came with or after a PDF or image whose real size the transcript does not show/);
+  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8');
+  assert.doesNotMatch(readme, /comes with an image or document in the same request, the published 1\.3 is used and any difference is spread over visible content/);
+  assert.match(readme, /goes into that content's share/);
+});
 
 // R4-L2 (ASSUMED that image/PDF-page pixels are not rescaled by the text tokenizer: image tokens
 // are priced from pixel counts). With a PDF in context at a switch, the measured ratio comes out
 // 1.16-1.17 for a true 1.30 text ratio, the footer reports that figure, and after an Opus ->
 // Sonnet switch npm test is over-charged 14% instead of 7%.
 test('round4: a PDF already in context does not skew the tokenizer ratio measured at a later switch',
-  { todo: 'R4-L2: hidden content is assumed to scale with the tokenizer when the ratio is measured' },
   async () => {
     const { L } = await gen({ steps: at({ 10: [{ k: 'pdf', pages: 20, unscaled: true }], 20: [{ k: 'model', model: OPUS48, mult: 1.3 }] }) });
     assert.ok(Math.abs(L.calibration.tokenizerRatio - 1.3) < 0.05, `measured ${L.calibration.tokenizerRatio.toFixed(3)} for a true 1.30`);
+    // builder: that switch is skipped (published ratio); a clean switch elsewhere is still measured,
+    // at a true ratio other than the published one
+    for (const unscaled of [false, true]) {
+      const r = await gen({ steps: at({ 5: [{ k: 'pdf', pages: 20, unscaled }], 15: [{ k: 'model', model: OPUS48, mult: 1.2 }], 20: [{ k: 'compact' }], 25: [{ k: 'model', model: SONNET46, mult: 1 }] }) });
+      assert.equal(r.L.calibration.tokenizerSwitches, 1);
+      assert.equal(r.L.calibration.tokenizerSwitchesSkipped, 1);
+      assert.ok(Math.abs(r.L.calibration.tokenizerRatio - 1.2) < 0.02, `measured ${r.L.calibration.tokenizerRatio.toFixed(3)} for a true 1.20`);
+    }
   });
 
 // ================================================================ R3-M2 variants (tool search)

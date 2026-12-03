@@ -395,8 +395,15 @@ export function tokenizerOf(model) {
  * segment, the ratio is measured at the switch: the context is almost the same on both sides, so
  * the jump in reported input is the tokenizer's (median over all switches). Without a switch inside
  * a segment, the published ~1.3 is used.
+ *
+ * A switch is no measure when content the transcript does not show is involved: an image or
+ * document arriving with the switch (its real size is unknown), or hidden content already carried
+ * (`hidden`, per request, from a first pass). Images and PDF pages are priced largely by their
+ * pixels (https://platform.claude.com/docs/en/build-with-claude/vision), which the text tokenizer
+ * does not change, so they would pull the measured ratio towards 1. Such switches are counted in
+ * `skipped`.
  */
-export function tokenizerScales(ctx, calls, k) {
+export function tokenizerScales(ctx, calls, k, hidden = null) {
   const fam = ctx.map((p) => tokenizerOf(calls[p.c].model));
   const live = (p) => !p.side && p.T > 0;
   let nOld = 0, nNew = 0;
@@ -405,14 +412,22 @@ export function tokenizerScales(ctx, calls, k) {
     if (fam[i] === 'claude-old') nOld++;
     else if (fam[i] === 'claude-new') nNew++;
   });
-  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0 };
+  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0 };
   const est = [];
+  let skipped = 0;
   for (let i = 0, prev = -1; i < ctx.length; i++) {
     const p = ctx[i];
     if (!live(p)) continue;
-    // a switch that also brings an image or document is skipped: that block's real size is unknown
-    if (prev >= 0 && ctx[prev].segment === p.segment && fam[prev] !== fam[i] && fam[prev] !== 'other' && fam[i] !== 'other' && !((p.d || 0) > (ctx[prev].d || 0))) {
+    if (prev >= 0 && ctx[prev].segment === p.segment && ctx[prev].hist === p.hist && fam[prev] !== fam[i] && fam[prev] !== 'other' && fam[i] !== 'other') {
       const a = ctx[prev];
+      // hidden content carried into the switch, as a share of the request (1% skews the ratio by
+      // well under 0.01)
+      const carried = hidden ? hidden[prev] * (a.m || 1) : 0;
+      if ((p.d || 0) > (a.d || 0) || carried > 0.01 * a.T) {
+        skipped++;
+        prev = i;
+        continue;
+      }
       const d = k * (p.x - a.x); // new content, in the previous tokenizer's units (close enough)
       const r = fam[prev] === 'claude-old' ? p.T / (a.T + d) : a.T / (p.T - d);
       if (Number.isFinite(r) && r > 0) est.push(r);
@@ -423,7 +438,7 @@ export function tokenizerScales(ctx, calls, k) {
   ratio = Math.min(RATIO_RANGE[1], Math.max(RATIO_RANGE[0], ratio));
   const ref = nNew > nOld ? ratio : 1; // the scale of the tokenizer most requests used
   const m = fam.map((f) => (f === 'claude-new' ? ratio : 1) / (f === 'other' ? 1 : ref));
-  return { m, ratio, measured: est.length };
+  return { m, ratio, measured: est.length, skipped };
 }
 
 /**
@@ -459,6 +474,8 @@ export function attribute(s, opts = {}) {
     ctx.push({ ...r, x, d: r.hist.dcum[r.n], T, side: c.side || (c.advisor ? 'advisor' : null) });
   }
   const live = (p) => p.T > 0 && !p.side;
+  const hasShape = s.shapes.size > 0;
+  const stepOpts = { cap: hasShape ? MAX_UNSEEN_WITH_SHAPE : MAX_UNSEEN };
   // put every request in one tokenizer's units (sessions that switch between Claude tokenizers)
   const fitOn = (level) => calibrate(ctx.flatMap((p, i) => (live(p) ? [{ x: p.x, T: (p.Tn ?? p.T) - (level ? level[i] : 0) }] : [])));
   let tok = tokenizerScales(ctx, s.calls, fitOn(null).k);
@@ -474,12 +491,18 @@ export function attribute(s, opts = {}) {
     tok = tokenizerScales(ctx, s.calls, cal.k * tok.m[oldAt]);
     applyTok();
     cal = fitOn(null);
+    // and once more without the switches that had hidden content in context (see tokenizerScales)
+    const pre = findSteps(ctx, cal.k, stepOpts);
+    if (pre.steps.length) {
+      // the rate for this measurement is fitted without the hidden content too
+      tok = tokenizerScales(ctx, s.calls, fitOn(pre.fitLevel).k * tok.m[oldAt], pre.level);
+      applyTok();
+      cal = fitOn(null);
+    }
   }
   // fit k and B, find hidden steps with that k, refit without them, until the fit settles. Running
   // to a settled fit (rather than stopping when the same requests are flagged) keeps the result
   // continuous in the input: a step that grows from nothing moves the fit a little, never at once.
-  const hasShape = s.shapes.size > 0;
-  const stepOpts = { cap: hasShape ? MAX_UNSEEN_WITH_SHAPE : MAX_UNSEEN };
   let st = findSteps(ctx, cal.k, stepOpts);
   for (let it = 0; it < 40 && st.fitted; it++) {
     const cal2 = fitOn(st.fitLevel);
@@ -767,7 +790,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, steps: st.steps.length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured },
+    calibration: { ...cal, hasShape, steps: st.steps.length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0 },
     calls: perCall,
     items: acc,
     causes,
