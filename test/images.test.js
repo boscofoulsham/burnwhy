@@ -8,6 +8,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { imageSize, claudeImageTokens, codexImageTokens, mediaOf, DEFAULT_IMAGE_TOKENS, DOC_TOKENS } from '../src/images.js';
 import { measureContent, parseClaudeSession } from '../src/claude.js';
 import { attribute, RATE_NOTE_MIN } from '../src/attribute.js';
+import { detectAll } from '../src/patterns.js';
 import { renderSession, sessionJson, makeStyle } from '../src/render.js';
 import { gen7, rng } from './review/round7-gen.js';
 import { tmp, run } from './review/helpers.js';
@@ -140,7 +141,7 @@ function browser(seed, shotTok, { clean = 0 } = {}) {
   return steps;
 }
 
-async function gen(steps, { model = 'claude-sonnet-4-6', sizes = null } = {}) {
+async function gen(steps, { model = 'claude-sonnet-4-6', sizes = null, edit = null } = {}) {
   const base = tmp('bw-img-');
   const home = join(base, 'home');
   const cwd = join(base, 'app');
@@ -152,9 +153,10 @@ async function gen(steps, { model = 'claude-sonnet-4-6', sizes = null } = {}) {
     writeFileSync(g.file, readFileSync(g.file, 'utf8').replace(/iVBORw0KGgo=/g, () => png(...sizes[i++])));
     assert.equal(i, sizes.length);
   }
+  if (edit) writeFileSync(g.file, edit(readFileSync(g.file, 'utf8')));
   const s = await parseClaudeSession(g.file);
   const L = attribute(s);
-  assert.equal(L.totals.all, g.total, 'totals stay exact');
+  if (!edit) assert.equal(L.totals.all, g.total, 'totals stay exact');
   return { g, s, L, home, cwd };
 }
 
@@ -269,4 +271,101 @@ test('the rate note stays quiet end to end on a clean session, and on too few do
   assert.ok(few.L.confidence.cleanSteps < RATE_NOTE_MIN);
   assert.equal(few.L.confidence.rateNote, false);
   assert.doesNotMatch(run([], { home: few.home, cwd: few.cwd }).out, /Low confidence in the fitted rate/);
+});
+
+test('a big screenshot of known size is flagged as a big output by its token cost', async () => {
+  const sizes = [];
+  const steps = browser(2, () => {
+    sizes.push([3840, 2160]);
+    return 4784;
+  });
+  const { L } = await gen(steps, { model: 'claude-opus-4-8', sizes });
+  const f = detectAll(L, { bigTokens: 4000 }).find((x) => x.id === 'big:mcp_out|playwright:browser_take_screenshot');
+  assert.ok(f, 'screenshots flagged');
+  assert.match(f.title, /~4\.8k per call/);
+});
+
+test('images of unknown size are never sized above what one image can cost on the tier', async () => {
+  // Sonnet 4.6 (standard tier, at most 1,568 tokens an image), but each screenshot arrives with
+  // 2,600 tokens: the rest is something else, found as hidden content
+  const { L } = await gen(browser(1, () => 2600));
+  assert.equal(L.calibration.imageGuess.std, 1568);
+  assert.ok(L.calibration.imageGuessJumps.std >= 30);
+});
+
+test('images of unknown size are measured only where they arrive alone, not next to a PDF', async () => {
+  const steps = [];
+  const r = rng(4);
+  // seven turns, each opening with a screenshot: three alone that can be measured (turns 2, 4 and
+  // 6; turn 0 has no request before it), and three with a 10-page PDF
+  for (let t = 0; t < 7; t++) {
+    steps.push({ k: 'prompt', chars: 300, imgs: [1196], ...(t % 2 ? { pdf: { pages: 10, perPage: 2000 } } : {}) });
+    for (let j = 0; j < 5; j++) steps.push({ k: 'tool', name: 'Bash', input: { command: 'npm test' }, chars: Math.round(1000 + 5000 * r()), dens: 0.28, label: 'Shell: npm test' });
+    steps.push({ k: 'end', chars: 300 });
+  }
+  const { L } = await gen(steps);
+  assert.equal(L.calibration.imageGuessJumps.std, 3);
+  assert.ok(Math.abs(L.calibration.imageGuess.std / 1196 - 1) < 0.1, `sized at ${L.calibration.imageGuess.std}`);
+});
+
+test('images in context at a tokenizer switch are taken off before the ratio is measured', async () => {
+  // ten 1092x1092 screenshots (1,521 tokens on both tiers: pixels, not the tokenizer) are in
+  // context when the session switches from Sonnet 4.6 to Opus 4.8 (true ratio 1.3 for text)
+  const r = rng(5);
+  const steps = [{ k: 'prompt', chars: 300, imgs: Array(10).fill(1521) }];
+  for (let i = 0; i < 40; i++) {
+    if (i === 20) steps.push({ k: 'model', model: 'claude-opus-4-8' });
+    steps.push({ k: 'tool', name: 'Bash', input: { command: 'npm test' }, chars: Math.round(1000 + 4000 * r()), dens: 0.28, label: 'Shell: npm test' });
+  }
+  steps.push({ k: 'end', chars: 300 });
+  const { L } = await gen(steps, { sizes: Array(10).fill([1092, 1092]) });
+  assert.equal(L.calibration.tokenizerSwitches, 1);
+  assert.ok(Math.abs(L.calibration.tokenizerRatio - 1.3) < 0.02, `ratio ${L.calibration.tokenizerRatio}`);
+});
+
+test('the rate note stays quiet when a mix of dense and sparse outputs moves the rate by chance', async () => {
+  // half the outputs at 0.2 tokens/char and half at 0.45: by chance the document-free start is
+  // 10-17% off the session's rate, about one standard error (seeds 2 and 3)
+  for (const seed of [2, 3]) {
+    const r = rng(seed);
+    const steps = [{ k: 'prompt', chars: 400 }];
+    const tool = () => ({ k: 'tool', name: 'Bash', input: { command: 'npm run x' }, chars: Math.round(500 + 11500 * r()), dens: r() < 0.5 ? 0.2 : 0.45, label: 'Shell: npm run x' });
+    for (let i = 0; i < 18; i++) steps.push(tool());
+    steps.push({ k: 'end', chars: 300 }, { k: 'prompt', chars: 200, imgs: [1196] });
+    for (let i = 0; i < 40; i++) steps.push(tool());
+    steps.push({ k: 'end', chars: 300 });
+    const { L } = await gen(steps, { sizes: [[1280, 720]] });
+    const cf = L.confidence;
+    assert.ok(Math.abs(cf.rateShift) >= 0.1 && cf.cleanSteps >= RATE_NOTE_MIN, `seed ${seed}: shift ${cf.rateShift}, ${cf.cleanSteps} increments`);
+    assert.ok(Math.abs(cf.rateShift) < 2 * cf.rateShiftSE, `seed ${seed}: ${cf.rateShift} vs se ${cf.rateShiftSE}`);
+    assert.equal(cf.rateNote, false, `seed ${seed}`);
+  }
+});
+
+test('a hidden step is not counted as one of the increments that measure the rate\'s spread', async () => {
+  // the denser-later session, plus 30k tokens the transcript does not show from request 50 on (no
+  // image or document next to it): found as a step; the note still fires
+  let call = 0;
+  const edit = (t) => t.split('\n').map((line) => {
+    if (!line.includes('"cache_read_input_tokens"')) return line;
+    const o = JSON.parse(line);
+    if (o.type !== 'assistant') return line;
+    const id = o.message.id;
+    if (id !== edit.last) {
+      edit.last = id;
+      call++;
+    }
+    if (call >= 50) o.message.usage.cache_read_input_tokens += 30000;
+    return JSON.stringify(o);
+  }).join('\n');
+  const r = rng(1);
+  const steps = [{ k: 'prompt', chars: 400 }];
+  const tool = (dens) => ({ k: 'tool', name: 'Bash', input: { command: 'npm run x' }, chars: Math.round(1500 + 5000 * r()), dens: dens * (0.92 + 0.16 * r()), label: 'Shell: npm run x' });
+  for (let i = 0; i < 24; i++) steps.push(tool(0.22));
+  steps.push({ k: 'end', chars: 300 }, { k: 'prompt', chars: 200, imgs: [1196] });
+  for (let i = 0; i < 40; i++) steps.push(tool(0.45));
+  steps.push({ k: 'end', chars: 300 });
+  const { L } = await gen(steps, { sizes: [[1280, 720]], edit });
+  assert.equal(L.calibration.steps, 1);
+  assert.equal(L.confidence.rateNote, true);
 });
