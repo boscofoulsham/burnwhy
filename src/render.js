@@ -5,6 +5,10 @@ import { fmtTokens, fmtDuration, pct, plural, findMisses, maxOf } from './patter
 import { clean } from './session.js';
 
 const SPARK = '▁▂▃▄▅▆▇█';
+// footer notes: input spread over visible causes because it could not be told apart (share of
+// input), and a fitted rate this far from the one fitted on requests with no image or document
+export const SPREAD_NOTE = 0.05;
+export const RATE_SHIFT_NOTE = 0.1;
 
 export function makeStyle(color) {
   const w = (code) => (s) => (color ? `\x1b[${code}m${s}\x1b[0m` : String(s));
@@ -114,8 +118,8 @@ export function renderSession(L, findings, opts, st) {
   const misses = new Set(findMisses(L.calls).map((m) => m.index));
   const marks = sp.buckets.map((b) => {
     for (let i = b.from; i < b.to; i++) if (misses.has(i)) return '!';
-    for (let i = Math.max(1, b.from); i < b.to; i++) if (L.calls[i].segment !== L.calls[i - 1].segment) return 'c';
-    if (b.from > 0 && L.calls[b.from].segment !== L.calls[b.from - 1].segment) return 'c';
+    for (let i = Math.max(1, b.from); i < b.to; i++) if (L.calls[i].compacted) return 'c';
+    if (b.from > 0 && L.calls[b.from].compacted) return 'c';
     return ' ';
   }).join('');
   lines.push(st.bold('Tokens per request') + st.dim(`   (${L.calls.length} requests, peak ${fmtTokens(maxOf(values))}${L.calls.length > 60 ? `, ${Math.ceil(L.calls.length / 60)} per column` : ''})`));
@@ -161,6 +165,13 @@ function renderFooter(lines, L, opts, st) {
     notes.push(`Low confidence: ${pct(cf.hidden, L.totals.input)} of input (${fmtTokens(cf.hidden)} tokens) could not be matched to anything in the ${L.session.agent === 'codex' ? 'rollout' : 'transcript'}, such as PDFs, large images or server-side tool expansions. It is listed as its own cause rather than blamed on visible content.${L.calibration.hasShape ? '' : ' The inferred system prompt line may include some of it too.'}${cf.worst ? ` Worst request: #${cf.worst.request}, ${pct(cf.worst.share, 1)} of its input unexplained.` : ''}`);
   } else if (cf && cf.worst && cf.worst.share >= 0.3) {
     notes.push(`Request #${cf.worst.request}: ${pct(cf.worst.share, 1)} of its input could not be matched to transcript content.`);
+  }
+  // input that jumped in like hidden content but could not be told apart from what arrived with it
+  if (cf && cf.spreadShare >= SPREAD_NOTE) {
+    notes.push(`${cf.hiddenShare >= 0.05 ? 'Also' : 'Low confidence'}: ${pct(cf.spread, L.totals.input)} of input (${fmtTokens(cf.spread)} tokens) looks like content the ${L.session.agent === 'codex' ? 'rollout' : 'transcript'} does not show (input jumped by more than the content that arrived with it explains), but it was too close to that content's size to tell the two apart. It is spread over the visible causes, so they are over-charged by up to that much.${cf.worstSpread ? ` Worst request: #${cf.worstSpread.request}, ${pct(cf.worstSpread.share, 1)} of its input.` : ''}`);
+  }
+  if (cf && Math.abs(cf.rateShift || 0) >= RATE_SHIFT_NOTE && cf.cleanK) {
+    notes.push(`Low confidence in the fitted rate: ${(1 / c.k).toFixed(1)} chars/token, against ${(1 / cf.cleanK).toFixed(1)} on the requests with no PDF or image in context. Content the transcript does not show may have moved it, and every share with it.`);
   }
   notes.push(`Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the transcript at ${(1 / c.k).toFixed(1)} chars/token (${c.method === 'fit' ? 'fitted to this session' : 'default'}) and scaled so each request adds up to its reported total.`);
   if (c.tokenizerRatio) notes.push(`This session used both Claude tokenizers (Claude 4.7 and later, and Sonnet 4.6 and earlier). Requests on the newer one were taken to use ${c.tokenizerRatio.toFixed(2)}x the tokens for the same content (${c.tokenizerSwitches ? `measured at ${c.tokenizerSwitches} ${c.tokenizerSwitches === 1 ? 'switch' : 'switches'}` : c.tokenizerSwitchesSkipped ? `the published ratio; ${c.tokenizerSwitchesSkipped === 1 ? 'the one switch' : 'every switch'} ${c.tokenizerSwitchesSkippedDoc === c.tokenizerSwitchesSkipped ? 'came with or after a PDF or image whose real size the transcript does not show' : 'came with or after content the transcript does not show'}, so ${c.tokenizerSwitchesSkipped === 1 ? 'it' : 'they'} could not be measured, and any difference from the published ratio is counted with that content` : 'the published ratio; no switch to measure'}).`);
@@ -238,7 +249,12 @@ export function sessionJson(L, findings) {
     compactions: s.compactions.length,
     totals: { ...L.totals, cost: undefined, ...(L.pricing.enabled ? { estCostUsd: +L.totals.cost.toFixed(6) } : {}) },
     calibration: { tokensPerChar: +L.calibration.k.toFixed(4), fixedBaseline: Math.round(L.calibration.B), method: L.calibration.method, systemPromptInTranscript: L.calibration.hasShape, newTokenizerRatio: L.calibration.tokenizerRatio ? +L.calibration.tokenizerRatio.toFixed(4) : null, rewinds: L.session.rewinds || 0 },
-    confidence: { unexplainedInput: Math.round(L.confidence.hidden), unexplainedShare: +L.confidence.hiddenShare.toFixed(4), worstRequest: L.confidence.worst ? { request: L.confidence.worst.request, unexplainedShare: +L.confidence.worst.share.toFixed(4) } : null },
+    confidence: {
+      unexplainedInput: Math.round(L.confidence.hidden), unexplainedShare: +L.confidence.hiddenShare.toFixed(4), worstRequest: L.confidence.worst ? { request: L.confidence.worst.request, unexplainedShare: +L.confidence.worst.share.toFixed(4) } : null,
+      spreadInput: Math.round(L.confidence.spread || 0), spreadShare: +(L.confidence.spreadShare || 0).toFixed(4),
+      tokensPerCharWithoutDocuments: L.confidence.cleanK ? +L.confidence.cleanK.toFixed(4) : null,
+      lowConfidence: L.confidence.hiddenShare >= 0.05 || (L.confidence.spreadShare || 0) >= SPREAD_NOTE || Math.abs(L.confidence.rateShift || 0) >= RATE_SHIFT_NOTE,
+    },
     causes: L.causes.filter((c) => c.tokens > 0).map((c) => causeJson(c, L.totals.all)),
     findings: findings.map(({ id, kind, tokens, title, lines, fix }) => ({ id, kind, tokens: Math.round(tokens), title, details: lines, fix })),
     perRequest: L.calls.map((c) => ({ ts: c.ts ? new Date(c.ts).toISOString() : null, model: c.model, input: c.T, cacheRead: c.read, cacheWrite: c.write, uncachedInput: c.fresh, output: c.output })),

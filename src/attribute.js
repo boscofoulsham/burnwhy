@@ -69,8 +69,10 @@ function* replay(s) {
   const runs = [];
   const fixedRuns = new Map();
   let fixed = null;
-  const newHist = () => ({ idx: [], cum: [0], dcum: [0], seen: 0, d: null, forkN: 0, pos: null });
-  const add = (run, i) => {
+  // kept: items a compaction kept from before it (they open the new run)
+  const newHist = () => ({ idx: [], cum: [0], dcum: [0], seen: 0, d: null, forkN: 0, pos: null, kept: null });
+  const add = (run, i, kept = false) => {
+    if (kept) (run.kept || (run.kept = new Set())).add(i);
     run.idx.push(i);
     run.cum.push(run.cum[run.cum.length - 1] + s.items[i].chars);
     run.dcum.push(run.dcum[run.dcum.length - 1] + (s.items[i].docChars || 0));
@@ -78,6 +80,7 @@ function* replay(s) {
   let hist = newHist();
   runs.push(hist);
   let segment = 0;
+  let byRewind = false; // the current segment was started by a /rewind to before a compaction
   const shapeRun = (hash) => {
     if (!fixedRuns.has(hash)) {
       const idx = s.shapes.get(hash) || [];
@@ -89,12 +92,13 @@ function* replay(s) {
     return fixedRuns.get(hash);
   };
   for (const ev of s.timeline) {
-    if (ev.t === 'item') add(hist, ev.i);
+    if (ev.t === 'item') add(hist, ev.i, ev.kept === true);
     else if (ev.t === 'shape') fixed = shapeRun(ev.hash);
     else if (ev.t === 'compact') {
       hist = newHist();
       runs.push(hist);
       segment++;
+      byRewind = ev.rewind === true;
     } else if (ev.t === 'rewind') {
       // a /rewind: the abandoned items leave the history. The rest goes on in a new run (history
       // only grows within a run); forkN is how many items it shares with the old run unchanged.
@@ -102,11 +106,11 @@ function* replay(s) {
       const forkN = hist.idx.findIndex((i) => drop.has(i));
       if (forkN < 0) continue;
       const h = newHist();
-      for (const i of hist.idx) if (!drop.has(i)) add(h, i);
+      for (const i of hist.idx) if (!drop.has(i)) add(h, i, !!(hist.kept && hist.kept.has(i)));
       h.forkN = forkN;
       hist = h;
       runs.push(hist);
-    } else if (ev.t === 'call') yield { c: ev.c, fixed, fn: fixed ? fixed.idx.length : 0, hist, n: hist.idx.length, segment, runs };
+    } else if (ev.t === 'call') yield { c: ev.c, fixed, fn: fixed ? fixed.idx.length : 0, hist, n: hist.idx.length, segment, byRewind, runs };
   }
 }
 
@@ -223,11 +227,13 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
     next[i] = nx;
     nx = i;
   }
-  // where the first image/document block in history positions [from, to) sits
+  // where the first image/document block that arrived in history positions [from, n) sits (not
+  // one a compaction kept)
   const docPos = (p, from) => {
-    const dc = p.hist && p.hist.dcum;
+    const run = p.hist;
+    const dc = run && run.dcum;
     if (!dc) return from;
-    for (let j = from; j < p.n; j++) if (dc[j + 1] > dc[j]) return j + 1;
+    for (let j = from; j < p.n; j++) if (dc[j + 1] > dc[j] && !(run.kept && run.kept.has(run.idx[j]))) return j + 1;
     return from;
   };
   // The first request of each compaction segment carries the fixed part and little else, so its
@@ -235,17 +241,35 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
   // with an image or document of their own are no reference (their residual includes the block's
   // real size); with none left, the fixed part is taken as at most what a system prompt and tool
   // definitions plausibly are (the cap that also splits the inferred fixed part in the report).
+  // Messages a compaction kept are not new at the stretch's first request: their characters are
+  // left out of the comparison, and an image or document among them is not one arriving (its
+  // hidden part, if any, is carried as a kept step).
+  const keptOf = (p) => {
+    let x = 0, d = 0;
+    const run = p.hist;
+    if (run && run.kept) {
+      for (let j = 0; j < p.n; j++) {
+        if (!run.kept.has(run.idx[j])) continue;
+        x += run.cum[j + 1] - run.cum[j];
+        d += run.dcum[j + 1] - run.dcum[j];
+      }
+    }
+    return { x, d };
+  };
   const startRef = new Map(); // segment -> reference residual from the other segments' starts
+  const startNew = new Map(); // segment -> {x, d}: its first request's content less the kept messages
   {
     const st0 = [];
     for (let i = 0, sg = null; i < ctx.length; i++) {
       const p = ctx[i];
       if (!live(p) || p.segment === sg) continue;
       sg = p.segment;
-      st0.push({ segment: sg, r: tn(p) - k * p.x, x: p.x, d: dOf(p) });
+      const kp = keptOf(p);
+      startNew.set(sg, { x: p.x - kp.x, d: dOf(p) - kp.d });
+      st0.push({ segment: sg, r: tn(p) - k * p.x, x: p.x - kp.x, d: dOf(p), dNew: dOf(p) - kp.d });
     }
     for (const z of st0) {
-      if (!z.d) continue;
+      if (!(z.dNew > 0)) continue;
       const pool = st0.filter((y) => !y.d && y !== z);
       const m = pool.length ? [...pool].sort((u, v) => u.r - v.r)[pool.length >> 1] : null;
       startRef.set(z.segment, m ? { r: m.r, x: m.x } : { r: cap, x: null });
@@ -253,29 +277,33 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
   }
   const extra = new Float64Array(ctx.length); // document excess at the session's first request, per request
   let seg = null, H = 0, F = 0, E = 0, prev = -1, ref = [];
+  let J = 0; // the whole jump of the steps kept messages carry into a stretch (not only the part above the bar)
   let firstSeg = true;
   const segSteps = []; // steps of the current segment
+  const origins = []; // every step found, in order (not the copies carried by kept messages)
   for (let i = 0; i < ctx.length; i++) {
     const p = ctx[i];
     if (!live(p)) continue;
     let first = false;
     if (p.segment !== seg) {
-      const before = [...segSteps];
       if (seg !== null) firstSeg = false;
       seg = p.segment;
       H = 0;
       F = 0;
       E = 0;
+      J = 0;
       prev = -1;
       ref = [];
       segSteps.length = 0;
       first = true;
-      // a compaction that keeps messages keeps the hidden content that came with them
-      for (const stp of before) {
+      // a compaction that keeps messages keeps the hidden content that came with them (from any
+      // earlier stretch: a rewind to before a compaction can bring back older messages)
+      for (const stp of origins) {
         if (stepPos(stp, p.hist) < 0) continue;
         const kept = { ...stp, segment: seg, kept: true };
         H += kept.size;
         F += kept.fit;
+        J += kept.jump;
         steps.push(kept);
         segSteps.push(kept);
       }
@@ -306,7 +334,7 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
         dd = dOf(p) - dOf(ctx[prev]);
         pos = ctx[prev].n;
       }
-    } else if (first && dOf(p) > 0 && startRef.has(seg)) {
+    } else if (first && startRef.has(seg)) {
       const z = startRef.get(seg);
       if (firstSeg) {
         // The session's first request, with an image or document in it. Its excess over the
@@ -320,41 +348,54 @@ export function findSteps(ctx, k, { cap = MAX_UNSEEN } = {}) {
         // in this segment, so compare it with the reference. Only with a document: without one,
         // the difference between two segment starts (what Claude Code re-adds after a compaction,
         // say) is not clear evidence.
+        const nw = startNew.get(seg);
         base = z.r;
-        dd = dOf(p);
-        dx = z.x === null ? dd : Math.max(0, p.x - dd - z.x) + dd;
+        dd = nw.d;
+        dx = z.x === null ? dd : Math.max(0, nw.x - dd - z.x) + dd;
         pos = 0;
       }
     }
     if (base !== null) {
-      const h = R - H - base;
+      // Compared with another stretch's start, what the kept messages carry is taken out whole:
+      // the part of their jump under the bar is in this request's residual too.
+      const carried = prev < 0 ? J : H;
+      const h = R - carried - base;
       const hasDoc = dd > 0;
       const bar = hasDoc
         ? Math.max(DOC_STEP_MIN, DOC_VISIBLE_RATIO * k * Math.max(0, dx - dd))
         : Math.max(STEP_MIN, 0.02 * tn(p), STEP_VISIBLE_RATIO * k * Math.max(0, dx));
-      if (h > bar) {
+      // For the rate fit, a jump next to an image or document is measured against the smallest
+      // bar, not one raised by the other new content: the block's real size is unknown, so a
+      // request that carries it says nothing about the rate. Fitted with it, a PDF that arrives
+      // together with a large tool output raises the rate, the raised rate hides the PDF under the
+      // bar, and the fit never comes back down.
+      const fitBar = hasDoc ? DOC_STEP_MIN : bar;
+      if (h > fitBar) {
         // the step is no bigger than what is still there on the next request; taking the smaller
         // of the two keeps every share continuous (no cliff where a jump stops counting as "still
         // there")
         const j = next[i];
-        const hEff = j < 0 ? h : Math.min(h, tn(ctx[j]) - k * ctx[j].x - H - base);
-        if (hEff > bar) {
-          const size = hEff - bar;
+        const hEff = j < 0 ? h : Math.min(h, tn(ctx[j]) - k * ctx[j].x - carried - base);
+        if (hEff > fitBar) {
+          // only the part above the bar is called hidden (it can be nothing: a jump next to a
+          // document that the other new content could explain is only left out of the fit)
+          const size = Math.max(0, hEff - bar);
           // The whole step is left out of the rate fit once it is clearly a step (twice the bar);
           // in between, the part left out ramps up from nothing, so the fit has no cliff either.
-          const fit = Math.min(hEff, 2 * size);
+          const fit = Math.min(hEff, 2 * (hEff - fitBar));
           H += size;
           F += fit;
           const at = hasDoc ? docPos(p, pos) : pos;
           // the step is tied to history items, so a later /rewind can tell whether it is still
           // there: the document itself, or else the newest item the request saw
           const stp = {
-            i, size, fit, segment: seg, pos: at, run: p.hist,
+            i, size, fit, jump: hEff, segment: seg, pos: at, run: p.hist,
             anchor: at > 0 ? p.hist.idx[at - 1] : -1,
             witness: hasDoc ? (at > 0 ? p.hist.idx[at - 1] : -1) : (p.n > 0 ? p.hist.idx[p.n - 1] : -1),
           };
           steps.push(stp);
           segSteps.push(stp);
+          origins.push(stp);
         }
       }
     }
@@ -474,6 +515,9 @@ export function attribute(s, opts = {}) {
   const overFixed = zero(); // an inferred fixed part bigger than a system prompt + tools plausibly is
   const side = { advisor: zero(), compaction: zero() };
   const output = { tokens: 0, cost: 0 };
+  // content that jumped in like hidden content (left out of the rate fit) but could not be told
+  // apart from visible content, so it was spread over the visible causes
+  let spread = 0, worstSpread = null;
 
   // pass 1: context size of each request
   const ctx = [];
@@ -490,6 +534,14 @@ export function attribute(s, opts = {}) {
   const stepOpts = { cap: hasShape ? MAX_UNSEEN_WITH_SHAPE : MAX_UNSEEN };
   // put every request in one tokenizer's units (sessions that switch between Claude tokenizers)
   const fitOn = (level) => calibrate(ctx.flatMap((p, i) => (live(p) ? [{ x: p.x, T: (p.Tn ?? p.T) - (level ? level[i] : 0) }] : [])));
+  // the rate fitted on requests with no image or document in context, or null when there are too
+  // few of them for a fit
+  const docFreeFit = () => {
+    const pts = ctx.flatMap((p) => (live(p) && !(p.d > 0) ? [{ x: p.x, T: p.Tn ?? p.T }] : []));
+    if (pts.length === ctx.filter(live).length) return null; // no documents: the same as fitOn(null)
+    const c = calibrate(pts);
+    return c.method === 'fit' ? c : null;
+  };
   let tok = tokenizerScales(ctx, s.calls, fitOn(null).k);
   const applyTok = () => ctx.forEach((p, i) => {
     p.m = tok.m ? tok.m[i] : 1;
@@ -512,12 +564,20 @@ export function attribute(s, opts = {}) {
       cal = fitOn(null);
     }
   }
-  // fit k and B, find hidden steps with that k, refit without them, until the fit settles. Running
-  // to a settled fit (rather than stopping when the same requests are flagged) keeps the result
-  // continuous in the input: a step that grows from nothing moves the fit a little, never at once.
+  // Find hidden steps, refit without them, find steps again with the new rate, until the fit
+  // settles. Running to a settled fit (rather than stopping when the same requests are flagged)
+  // keeps the result continuous in the input: a step that grows from nothing moves the fit a little,
+  // never at once.
+  // The search starts from a rate fitted without the hidden content: on the requests with no image
+  // or document in context. A rate fitted with it (a PDF's pages raise every later request) is too
+  // high, and when the PDF arrives together with a lot of other new content (a large tool output),
+  // that rate can put the PDF under the bar: no step is found, nothing is refitted, and the whole
+  // session is charged at the inflated rate.
+  const clean = docFreeFit();
+  if (clean) cal = clean;
   let st = findSteps(ctx, cal.k, stepOpts);
-  for (let it = 0; it < 40 && st.fitted; it++) {
-    const cal2 = fitOn(st.fitLevel);
+  for (let it = 0; it < 40; it++) {
+    const cal2 = fitOn(st.fitted ? st.fitLevel : null);
     const settled = Math.abs(cal2.k - cal.k) < 1e-9 && Math.abs(cal2.B - cal.B) < 1e-6;
     cal = cal2;
     st = findSteps(ctx, cal.k, stepOpts);
@@ -570,6 +630,11 @@ export function attribute(s, opts = {}) {
       scale = 0;
     } else scale = Math.min(HIDDEN_RATIO, (Tv - b) / S);
     const f = k * mi * scale; // tokens per character for this request
+    const u = Math.min(Math.max(0, st.fitLevel[ci] - st.extra[ci] - st.level[ci]) * mi, Math.max(0, Tv - b - S));
+    if (u > 0) {
+      spread += u;
+      if (!worstSpread || u / T > worstSpread.share) worstSpread = { request: perCall.length + 1, share: u / T, tokens: u };
+    }
     // token-space regions, oldest content first: cache read, then cache write, then uncached
     const regions = [
       ['read', 0, c.read, rate ? rate.read : 0],
@@ -670,7 +735,9 @@ export function attribute(s, opts = {}) {
       output: c.output,
       shape: c.shape,
       segment: r.segment,
-      rewound: ci > 0 && ctx[ci - 1].segment === r.segment && ctx[ci - 1].hist !== r.hist,
+      rewound: ci > 0 && (ctx[ci - 1].segment === r.segment ? ctx[ci - 1].hist !== r.hist : r.byRewind),
+      // the first request after a compaction (not after a /rewind to before one)
+      compacted: ci > 0 && ctx[ci - 1].segment !== r.segment && !r.byRewind,
       scale,
       unexplained: unexplained > 1e-9 ? unexplained : 0,
       contextItems: r.fn + r.n,
@@ -802,13 +869,18 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, steps: st.steps.filter((x) => !x.kept).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0 },
+    calibration: { ...cal, hasShape, steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0 },
     calls: perCall,
     items: acc,
     causes,
     totals,
     drift: exactSum - totals.all,
-    confidence: { hidden: hiddenAll, hiddenShare: totals.input > 0 ? hiddenAll / totals.input : 0, worst },
+    confidence: {
+      hidden: hiddenAll, hiddenShare: totals.input > 0 ? hiddenAll / totals.input : 0, worst,
+      spread, spreadShare: totals.input > 0 ? spread / totals.input : 0, worstSpread,
+      // the rate fitted on the requests with no image or document in context, when there are enough
+      cleanK: clean ? clean.k : null, rateShift: clean ? k / clean.k - 1 : 0,
+    },
     subagents: subs,
     pricing: { enabled: !!prices, priced, unpriced, unpricedModels: [...unpricedModels], path: prices ? prices.path : null, asOf: prices ? prices.asOf : null },
   };

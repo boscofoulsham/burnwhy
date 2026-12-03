@@ -60,7 +60,7 @@ test('round4: README Limits PDF numbers reproduce on the review\'s test session'
   }
 });
 
-test('round4: README npm test over-charge (7% / 11% / 13%) and rate drift (<0.5% found, +3% for 2 pages) reproduce', async () => {
+test('round4: README npm test over-charge (7% / 11% / 13%) and rate drift (<0.5% found, under 1% for 2 pages) reproduce', async () => {
   const over = (r) => 100 * (npmOf(r.L) / r.g.truth['npm test'] - 1);
   const none = await gen({ steps: steps() });
   const one = await gen({ steps: at({ 14: [{ k: 'pdf', pages: 20 }] }) });
@@ -69,8 +69,10 @@ test('round4: README npm test over-charge (7% / 11% / 13%) and rate drift (<0.5%
   for (const [r, pct] of [[none, 7], [one, 11], [two, 13]]) assert.ok(Math.abs(over(r) - pct) <= 1, `README ${pct}%, measured ${over(r).toFixed(1)}%`);
   const k0 = none.L.calibration.k;
   assert.ok(Math.abs(one.L.calibration.k / k0 - 1) < 0.005, `k ${k0} -> ${one.L.calibration.k}`);
+  // Since the R6-M1 fix, a jump next to a document is left out of the rate fit above the smallest
+  // bar (1k tokens), so the 2-page PDF that is not found no longer raises the rate by 3%.
   const drift2 = 100 * (small.L.calibration.k / k0 - 1);
-  assert.ok(Math.abs(drift2 - 3) <= 1, `2-page PDF raised k ${drift2.toFixed(2)}% (README: 3%)`);
+  assert.ok(drift2 >= 0 && drift2 < 1, `2-page PDF raised k ${drift2.toFixed(2)}% (README: under 1%)`);
 });
 
 test('round4: README tokenizer numbers reproduce (0% hidden; ratio measured 1.30 / 1.20 for one switch and opusplan-style)', async () => {

@@ -60,3 +60,17 @@ test('limits: a PDF in the first message and another after a compaction (R4-L3):
   const none = await gen({ steps: steps() });
   assert.ok(Math.abs(b.L.calibration.k / none.L.calibration.k - 1) < 0.005, `k ${b.L.calibration.k} vs ${none.L.calibration.k}`);
 });
+
+test('limits: a PDF that arrives with a large tool output (R6-M1): found share, rate, over-charge and the note', async () => {
+  const none = await gen({ steps: steps() });
+  const logN = (chars) => ({ k: 'tool', name: 'Bash', input: { command: 'cat build.log' }, chars, dens: 0.28, label: 'build.log' });
+  const want = [[40000, 10, 26, 21], [60000, 10, 0, 26], [60000, 20, 47, 27], [90000, 20, 23, 34]];
+  for (const [chars, pages, pct, npm] of want) {
+    const r = await gen({ steps: at({ 14: [logN(chars), { k: 'pdf', pages }] }) });
+    const what = `${chars / 1000}k log, ${pages} pages`;
+    near(100 * hiddenOf(r.L) / r.g.truth.PDF, pct, `${what}: found`);
+    near(100 * (npmX(r) - 1), npm, `${what}: npm test over-charge`);
+    assert.ok(Math.abs(r.L.calibration.k / none.L.calibration.k - 1) < 0.002, `${what}: k ${r.L.calibration.k} vs ${none.L.calibration.k}`);
+    assert.ok(r.L.confidence.spreadShare >= 0.11 - 0.005 && r.L.confidence.spreadShare < 0.19 + 0.005, `${what}: spread ${r.L.confidence.spreadShare}`);
+  }
+});

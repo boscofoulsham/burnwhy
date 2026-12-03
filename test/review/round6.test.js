@@ -1,7 +1,7 @@
 // Independent review, round 6 (reviewing fbc6c38): compactions that keep messages (stacked, nested,
 // "from here", partial lists), rewinds into kept tails and above compactions (with and without the
 // 2.1.335 marker), and kept messages that carry PDFs. Every case is compared with the true context
-// that round6-gen.js tracks line by line. Open findings are todo tests named after the finding.
+// that round6-gen.js tracks line by line. The findings were todo tests named after them; all are fixed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -138,7 +138,7 @@ test('round6: preserved lists: a uuid not in the file is skipped, preservedSegme
 // (npm test up to 1.53x) and no low-confidence note. Started at the true rate, the same session
 // settles with the PDF partly found. Kept tails make it reachable in more sessions: a 20-page PDF
 // with a 60k log is found (47%) with no compaction or a plain one, and 0% when a compaction keeps it.
-test('round6: a PDF arriving with a large tool output does not knock the rate fit off', { todo: 'R6-M1' }, async () => {
+test('round6: a PDF arriving with a large tool output does not knock the rate fit off', async () => {
   const ref = await gen(steps5());
   for (const [name, o] of Object.entries({
     'no compaction, 40k log, 10 pages': { at: { 14: [logN(40000), pdf(10)] } },
@@ -155,7 +155,7 @@ test('round6: a PDF arriving with a large tool output does not knock the rate fi
 // kept tail. A PDF in the first message after a compaction that keeps one or two turns is found
 // 71% / 54% (20 pages) and 36% (10 pages), against 88% / 75% when the compaction keeps nothing
 // (README: "a 20-page PDF in the first message after a compaction: 92%").
-test('round6: a PDF in the first message after a compaction that keeps messages is found as after one that does not', { todo: 'R6-L1' }, async () => {
+test('round6: a PDF in the first message after a compaction that keeps messages is found as after one that does not', async () => {
   const plain = await gen(steps5({ turn: { 5: [{ k: 'compact' }, pdf(20)] } }));
   for (const from of [4, 3]) {
     const r = await gen(steps5({ turn: { [from]: [mk('k')], 5: [{ k: 'compact', keep: 'k' }, pdf(20)] } }));
