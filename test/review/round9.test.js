@@ -4,7 +4,7 @@
 // round9-gen.js, written for this round: every image keeps its pixel size and is re-priced on the
 // model of each request (so a /model switch changes what the images in context cost), the newer
 // tokenizer's true ratio is a parameter, and compactions that keep messages and /rewind markers are
-// tracked line by line. Open findings are todo tests named after the finding.
+// tracked line by line. The round's findings (R9-L1, R9-L2) are tests named after the finding.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, dirname } from 'node:path';
@@ -163,6 +163,8 @@ test('round9: images of unknown size in a subagent are counted in the parent\'s 
   assert.ok(L.confidence.guessedImageMaxShare > 0.4, `${L.confidence.guessedImageMaxShare}`);
   assert.equal(L.confidence.imageNote, true);
   assert.match(footer(L), /Low confidence: 20 images have no size in the transcript/);
+  // the parent ran on Sonnet 4.6: the bound names the model that carried the images, not "this model"
+  assert.match(footer(L), /at the most one image can cost on the model that carried them \(~4\.8k tokens\)/);
 });
 
 test('round9: Codex: data-URL images are charged their patch cost, image URLs count as unknown and get the note', async () => {
@@ -182,35 +184,43 @@ test('round9: Codex: data-URL images are charged their patch cost, image URLs co
   }
 });
 
-// ---------------------------------------------------------------- open findings (round 9)
+// ---------------------------------------------------------------- round-9 findings, fixed
 
-// R9-L1. The note's bound is "the most one image can cost on each request's model", but a model id
-// burnwhy does not recognise as Claude 4.7+ (a gateway's "anthropic/claude-opus-4.8", the dot form
-// "claude-opus-4.8", an alias such as "opus") is put on the standard tier, so the bound is 1,568.
-// High-resolution captures of 2560x1600 (4,784 tokens each) that were 23-25% of input are bounded at
-// 7.8-8.4%, and the image note stays quiet (the hidden-content note does fire there).
-test('round9: the image note bound is not below an image\'s real cost on a model id burnwhy does not recognise', { todo: 'R9-L1' }, async () => {
-  const base = tmp('bw-r9-');
-  const home = join(base, 'home'), cwd = join(base, 'app');
-  mkdirSync(cwd, { recursive: true });
-  const g = gen9({ home, cwd, seed: 1, model: 'claude-opus-4-8', steps: coding({ seed: 1, n: 60, hook: (i) => (i % 6 === 3 ? { replace: true, steps: [shot(2560, 1600, 'path')] } : null) }) });
-  writeFileSync(g.file, readFileSync(g.file, 'utf8').replaceAll('"model":"claude-opus-4-8"', '"model":"anthropic/claude-opus-4.8"'));
-  const L = attribute(await parseClaudeSession(g.file));
-  const trueShare = score(L, g, [SHOT]).trueImgShare;
-  assert.ok(trueShare > 0.2);
-  assert.ok(L.confidence.guessedImageMaxShare >= trueShare, `bound ${L.confidence.guessedImageMaxShare} under the real ${trueShare}`);
+// R9-L1 (fixed). The note's bound is "the most one image can cost on each request's model", but a
+// model id burnwhy did not recognise as Claude 4.7+ (a gateway's "anthropic/claude-opus-4.8", the dot
+// form "claude-opus-4.8", an alias such as "opus") was put on the standard tier, so the bound was
+// 1,568. High-resolution captures of 2560x1600 (4,784 tokens each) that were 23-25% of input were
+// bounded at 7.8-8.4%, and the image note stayed quiet (the hidden-content note did fire there).
+// Builder: the dot form is read as the hyphen form (so it is Opus 4.8, on the high tier), a provider
+// prefix such as "anthropic/" is dropped, and a model id still not recognised is bounded at the
+// high tier's 4,784 (src/images.js, capSchemeOf).
+test('round9: the image note bound is not below an image\'s real cost on a model id burnwhy does not recognise', async () => {
+  for (const id of ['anthropic/claude-opus-4.8', 'claude-opus-4.8', 'opus']) {
+    const base = tmp('bw-r9-');
+    const home = join(base, 'home'), cwd = join(base, 'app');
+    mkdirSync(cwd, { recursive: true });
+    const g = gen9({ home, cwd, seed: 1, model: 'claude-opus-4-8', steps: coding({ seed: 1, n: 60, hook: (i) => (i % 6 === 3 ? { replace: true, steps: [shot(2560, 1600, 'path')] } : null) }) });
+    writeFileSync(g.file, readFileSync(g.file, 'utf8').replaceAll('"model":"claude-opus-4-8"', `"model":"${id}"`));
+    const L = attribute(await parseClaudeSession(g.file));
+    const trueShare = score(L, g, [SHOT]).trueImgShare;
+    assert.ok(trueShare > 0.2, id);
+    assert.ok(L.confidence.guessedImageMaxShare >= trueShare, `${id}: bound ${L.confidence.guessedImageMaxShare} under the real ${trueShare}`);
+    assert.deepEqual(L.confidence.guessedImageSchemes, ['high'], id);
+    assert.equal(L.confidence.imageNote, true, id);
+  }
 });
 
-// R9-L2. With an image of unknown size in context at the only switch, the footer says "any
+// R9-L2 (fixed). With an image of unknown size in context at the only switch, the footer said "any
 // difference from the published ratio is counted with that content". It is not: the images are
 // charged at the default whatever the ratio, and the difference is spread over the text causes. At a
 // true ratio of 1.30, 1.22 and 1.10 the screenshots were charged 0.68x, 0.53x and 0.53x, and text
-// error rose from 7-8% to 9-11% and 11-13%.
-test('round9: the footer does not say the ratio difference is counted with images of unknown size', { todo: 'R9-L2' }, async () => {
+// error rose from 7-8% to 9-11% and 11-13%. Builder: the footer now says that.
+test('round9: the footer does not say the ratio difference is counted with images of unknown size', async () => {
   const sh = SHAPES.switchUnknown(1);
   const { L } = await claude({ seed: 1, model: sh.model, ratio: 1.1, steps: sh.steps });
   assert.equal(L.calibration.tokenizerSwitchesSkipped, 1);
   assert.doesNotMatch(footer(L), /any difference from the published ratio is counted with that content/);
+  assert.match(footer(L), /any difference from the published ratio is spread over the other causes/);
 });
 
 test('round9: --json carries the image note fields for a switch session with images of unknown size', async () => {

@@ -45,6 +45,10 @@ test('tokenizerOf: Claude 4.7+ and Mythos use the new tokenizer, Sonnet 4.6 and 
   for (const m of ['claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5-5', 'claude-sonnet-5', 'claude-haiku-5-5', 'claude-mythos-preview', 'us.anthropic.claude-opus-4-8-v1:0']) assert.equal(tokenizerOf(m), 'claude-new', m);
   for (const m of ['claude-sonnet-4-6', 'claude-sonnet-4-5-20250929', 'claude-opus-4-20250514', 'claude-opus-4-1-20250805', 'claude-haiku-4-5', 'claude-3-5-sonnet-20241022']) assert.equal(tokenizerOf(m), 'claude-old', m);
   for (const m of ['gpt-5.1-codex', 'unknown', '']) assert.equal(tokenizerOf(m), 'other', m);
+  // gateway and dot forms (R9-L1)
+  for (const m of ['claude-opus-4.8', 'anthropic/claude-opus-4.8', 'anthropic/claude-sonnet-5']) assert.equal(tokenizerOf(m), 'claude-new', m);
+  for (const m of ['claude-sonnet-4.6', 'anthropic/claude-haiku-4.5', 'claude-3.5-sonnet']) assert.equal(tokenizerOf(m), 'claude-old', m);
+  for (const m of ['opus', 'sonnet', 'claude-opus-latest']) assert.equal(tokenizerOf(m), 'other', m);
 });
 
 test('a tokenizer switch is measured at the switch and creates no hidden content', () => {

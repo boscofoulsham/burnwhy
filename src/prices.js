@@ -21,8 +21,10 @@ export function loadPrices(path = DEFAULT_PRICES_PATH) {
 export function normaliseModel(id) {
   let m = String(id || '').toLowerCase();
   const at = m.indexOf('claude-');
-  if (at > 0) m = m.slice(at); // us.anthropic.claude-..., anthropic.claude-...
-  return m.replace(/@.*$/, '');
+  if (at > 0) m = m.slice(at); // us.anthropic.claude-..., anthropic.claude-..., anthropic/claude-... (gateways)
+  m = m.replace(/@.*$/, '');
+  // the dot form some gateways use (claude-opus-4.8, claude-3.5-sonnet) as the API's hyphen form
+  return at >= 0 ? m.replace(/(\d)\.(?=\d)/g, '$1-') : m;
 }
 
 /** Longest key that is the whole id or a prefix followed by "-", "@", ":" or "[". */

@@ -82,6 +82,12 @@ test('price table: longest prefix wins, cloud prefixes ignored, tiers applied', 
   assert.equal(findRate(t, 'claude-opus-4-5-20251101').input, 5);
   assert.equal(findRate(t, 'claude-opus-5-5').output, 20);
   assert.equal(findRate(t, 'gpt-5-codex'), null);
+  // gateway names: a provider prefix is dropped and the dot form is read as the hyphen form (R9-L1)
+  assert.equal(normaliseModel('anthropic/claude-opus-4.8'), 'claude-opus-4-8');
+  assert.equal(normaliseModel('openrouter/anthropic/claude-sonnet-4.6'), 'claude-sonnet-4-6');
+  assert.equal(normaliseModel('claude-3.5-sonnet'), 'claude-3-5-sonnet');
+  assert.equal(normaliseModel('gpt-5.1-codex'), 'gpt-5.1-codex');
+  assert.equal(findRate(t, 'anthropic/claude-opus-4.8').input, 5);
   const low = ratesFor(t, 'claude-haiku-5-5', 50000);
   const high = ratesFor(t, 'claude-haiku-5-5', 150000);
   assert.ok(high.input > low.input);

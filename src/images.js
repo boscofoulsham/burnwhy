@@ -146,7 +146,7 @@ export const MAX_IMAGE_TOKENS = { std: TIERS.standard.max, high: TIERS.high.max,
 
 /**
  * One image or document block: its token cost on each pricing scheme, or `guessed` for an image
- * whose size the data does not give (sized later, per session).
+ * whose size the data does not give (counted at DEFAULT_SIZE in src/attribute.js).
  */
 export function mediaOf(block, kind = 'image') {
   if (kind === 'document') return { std: DOC_TOKENS, high: DOC_TOKENS, oai: DOC_TOKENS, guessed: false };
@@ -170,4 +170,16 @@ export function addMedia(into, m) {
 export function schemeOf(agent, tokenizer) {
   if (agent === 'codex') return 'oai';
   return tokenizer === 'claude-new' ? 'high' : 'std';
+}
+
+/**
+ * The scheme whose MAX_IMAGE_TOKENS bounds an image of unknown size on a request (the image note).
+ * A Claude model id burnwhy does not recognise (an alias such as `opus`, a gateway's own name) may
+ * be on the high-resolution tier, so its bound is that tier's 4,784, not the standard 1,568: a
+ * bound that is too low would keep the note quiet. Only models recognised as Sonnet 4.6 and earlier
+ * are bounded at the standard tier.
+ */
+export function capSchemeOf(agent, tokenizer) {
+  if (agent === 'codex') return 'oai';
+  return tokenizer === 'claude-old' ? 'std' : 'high';
 }

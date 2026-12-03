@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { imageSize, claudeImageTokens, codexImageTokens, mediaOf, DEFAULT_IMAGE_TOKENS, MAX_IMAGE_TOKENS, DOC_TOKENS } from '../src/images.js';
+import { imageSize, claudeImageTokens, codexImageTokens, mediaOf, schemeOf, capSchemeOf, DEFAULT_IMAGE_TOKENS, MAX_IMAGE_TOKENS, DOC_TOKENS } from '../src/images.js';
 import { measureContent, parseClaudeSession } from '../src/claude.js';
 import { attribute, RATE_NOTE_MIN } from '../src/attribute.js';
 import { detectAll } from '../src/patterns.js';
@@ -207,7 +207,7 @@ test('images of unknown size are counted at the default size, and the note says 
     assert.ok(cf.guessedImageShare > 0.1 && cf.guessedImageMaxShare > 3 * cf.guessedImageShare - 0.01);
     assert.equal(cf.imageNote, true);
     const text = footer(L);
-    assert.match(text, /Low confidence: 36 images have no size in the transcript \(the image data is missing or unreadable\)\. Each was counted as a 1280x720 screenshot \(~1\.2k tokens\), [\d.]+% of input; at the most one image can cost on this model \(~4\.8k tokens\) they would be [\d.]+%\. So the share charged to images is uncertain/);
+    assert.match(text, /Low confidence: 36 images have no size in the transcript \(the image data is missing or unreadable\)\. Each was counted as a 1280x720 screenshot \(~1\.2k tokens\), [\d.]+% of input; at the most one image can cost on the model that carried them \(~4\.8k tokens\) they would be [\d.]+%\. So the share charged to images is uncertain/);
     const j = sessionJson(L, []).confidence;
     assert.equal(j.lowConfidence, true);
     assert.equal(j.imageLowConfidence, true);
@@ -293,7 +293,10 @@ test('a tokenizer switch with images of unknown size in context is not measured,
   assert.deepEqual(L.confidence.guessedImageSchemes, ['std', 'high']);
   assert.equal(L.confidence.imageNote, true);
   assert.match(footer(L), /at the most one image can cost on each request's model \(~1\.6k or ~4\.8k tokens\) they would be/);
-  assert.match(footer(L), /taken to use 1\.30x the tokens for the same content \(the published ratio; the one switch came with or after a PDF or image whose real size the transcript does not show/);
+  assert.equal(c.tokenizerSwitchesSkippedImage, 1);
+  // the screenshots are charged at the default whatever the ratio: the difference goes to the other causes (R9-L2)
+  assert.match(footer(L), /taken to use 1\.30x the tokens for the same content \(the published ratio; the one switch came while images whose size the transcript does not show were in context, so it could not be measured, and any difference from the published ratio is spread over the other causes \(those images are counted at the default size whatever the ratio\)\)/);
+  assert.doesNotMatch(footer(L), /counted with that content/);
 });
 
 // ---------------------------------------------------------------- the rate note, end to end (R7-L2)
@@ -433,4 +436,14 @@ test('a hidden step is not counted as one of the increments that measure the rat
   const { L } = await gen(steps, { sizes: [[1280, 720]], edit });
   assert.equal(L.calibration.steps, 1);
   assert.equal(L.confidence.rateNote, true);
+});
+
+test('an image of unknown size on a model id burnwhy does not recognise is bounded at the high tier (R9-L1)', () => {
+  // priced on the standard tier (known sizes), but the note's bound can't be kept low by an unknown id
+  assert.equal(schemeOf('claude', 'other'), 'std');
+  assert.equal(capSchemeOf('claude', 'other'), 'high');
+  assert.equal(capSchemeOf('claude', 'claude-new'), 'high');
+  assert.equal(capSchemeOf('claude', 'claude-old'), 'std');
+  assert.equal(capSchemeOf('codex', 'other'), 'oai');
+  assert.equal(MAX_IMAGE_TOKENS[capSchemeOf('claude', 'other')], 4784);
 });

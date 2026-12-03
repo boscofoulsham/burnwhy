@@ -30,7 +30,7 @@
 // in a 200-request session costs ~1.4M input tokens. That "carry" is the main thing this reveals.
 
 import { ratesFor, normaliseModel } from './prices.js';
-import { schemeOf, DEFAULT_IMAGE_TOKENS, MAX_IMAGE_TOKENS } from './images.js';
+import { schemeOf, capSchemeOf, DEFAULT_IMAGE_TOKENS, MAX_IMAGE_TOKENS } from './images.js';
 
 export const DEFAULT_TOKENS_PER_CHAR = 0.25;
 
@@ -123,7 +123,6 @@ function* replay(s) {
   }
 }
 
-/** Largest j with cum[j] <= x (cum is non-decreasing, cum[0] = 0). */
 const SCHEMES = ['std', 'high', 'oai'];
 // Images whose size the transcript does not give are counted at a stated default (a 1280x720
 // screenshot, src/images.js) and never sized from the session: one size for every such image can be
@@ -132,6 +131,7 @@ const SCHEMES = ['std', 'high', 'oai'];
 // times the most one image can cost on the tier, so a low default can't keep the note quiet.
 export const IMAGE_NOTE = 0.1;
 
+/** Largest j with cum[j] <= x (cum is non-decreasing, cum[0] = 0). */
 function locate(cum, x, hi) {
   let lo = 0;
   while (lo < hi) {
@@ -496,9 +496,9 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
     if (fam[i] === 'claude-old') nOld++;
     else if (fam[i] === 'claude-new') nNew++;
   });
-  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0, skippedDoc: 0 };
+  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0, skippedDoc: 0, skippedArrive: 0, skippedImage: 0 };
   const est = [];
-  let skipped = 0, skippedDoc = 0;
+  let skipped = 0, skippedDoc = 0, skippedArrive = 0, skippedImage = 0;
   for (let i = 0, prev = -1; i < ctx.length; i++) {
     const p = ctx[i];
     if (!live(p)) continue;
@@ -511,6 +511,12 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
         skipped++;
         // with an image or document arriving or in context, or with other hidden content only
         if ((p.d || 0) > 0) skippedDoc++;
+        // where the difference from the ratio used goes (the footer says): content arriving with the
+        // switch takes it in its share; an image of unknown size in context alone is charged at the
+        // default whatever the ratio, so it is spread over the other causes; hidden content in
+        // context shares it with them
+        if ((p.d || 0) > (a.d || 0)) skippedArrive++;
+        else if (!(carried > 0.01 * a.T)) skippedImage++;
         prev = i;
         continue;
       }
@@ -526,7 +532,7 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
   ratio = Math.min(RATIO_RANGE[1], Math.max(RATIO_RANGE[0], ratio));
   const ref = nNew > nOld ? ratio : 1; // the scale of the tokenizer most requests used
   const m = fam.map((f) => (f === 'claude-new' ? ratio : 1) / (f === 'other' ? 1 : ref));
-  return { m, ratio, measured: est.length, skipped, skippedDoc };
+  return { m, ratio, measured: est.length, skipped, skippedDoc, skippedArrive, skippedImage };
 }
 
 /** The pricing scheme most requests used (for reporting). */
@@ -610,7 +616,7 @@ export function attribute(s, opts = {}) {
   // images whose size the transcript did not give (counted at the default size); guessedMax is what
   // those images would be at the most one image can cost on each request's tier
   let media = 0, guessed = 0, guessedMax = 0;
-  const guessedSchemes = new Set(); // the pricing schemes of the requests that carried them
+  const guessedSchemes = new Set(); // the schemes whose cap bounded them (capSchemeOf), per request that carried them
   const guess = DEFAULT_IMAGE_TOKENS;
 
   // pass 1: context size of each request
@@ -623,8 +629,9 @@ export function attribute(s, opts = {}) {
     const x = (r.fixed ? r.fixed.cum[r.fn] : 0) + r.hist.cum[r.n];
     // image and document blocks in context, in tokens on this request's model (src/images.js):
     // those of known size, and the number of images of unknown size
-    const sc = schemeOf(s.agent, tokenizerOf(c.model));
-    ctx.push({ ...r, x, d: r.hist.dcum[r.n], Ik: r.hist.icum[sc][r.n], g: r.hist.gcum[r.n], sc, T, side: c.side || (c.advisor ? 'advisor' : null) });
+    const tz = tokenizerOf(c.model);
+    const sc = schemeOf(s.agent, tz);
+    ctx.push({ ...r, x, d: r.hist.dcum[r.n], Ik: r.hist.icum[sc][r.n], g: r.hist.gcum[r.n], sc, cap: capSchemeOf(s.agent, tz), T, side: c.side || (c.advisor ? 'advisor' : null) });
   }
   const live = (p) => p.T > 0 && !p.side;
   const hasShape = s.shapes.size > 0;
@@ -706,9 +713,9 @@ export function attribute(s, opts = {}) {
     }
     const wRate = rate ? (c.write5m + c.write1h > 0 ? (c.write5m * rate.write5m + c.write1h * rate.write1h) / (c.write5m + c.write1h) : rate.write5m) : 0;
     const write = c.write5m + c.write1h;
-    if (!r.side && r.g > 0) {
-      guessedMax += Math.min(T, r.g * MAX_IMAGE_TOKENS[r.sc]);
-      guessedSchemes.add(r.sc);
+    if (!r.side && r.g > 0 && T > 0) {
+      guessedMax += Math.min(T, r.g * MAX_IMAGE_TOKENS[r.cap]);
+      guessedSchemes.add(r.cap);
     }
     if (r.side) {
       // advisor and server-side compaction sub-inferences read their own copy of the context;
@@ -1005,7 +1012,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, imageGuess: { ...guess }, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0 },
+    calibration: { ...cal, hasShape, imageGuess: { ...guess }, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0, tokenizerSwitchesSkippedArrive: tok.skippedArrive || 0, tokenizerSwitchesSkippedImage: tok.skippedImage || 0 },
     calls: perCall,
     items: acc,
     causes,
