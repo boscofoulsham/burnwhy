@@ -314,7 +314,6 @@ function parentWithWindowError(pid, cwd) {
 // are counted as the child's own. --session <child> over-counts; --days and fold-in stay exact
 // (the cumulative-total key is shared), but the usage can land on the child.
 test('round4: a sub-agent replaying a parent that hit the context window counts only its own usage',
-  { todo: 'R4-L4: a parent total reset by ContextWindowExceeded ends the child replay early' },
   async () => {
     const { home, cwd } = setup();
     const pid = '019ae001-0000-7000-8000-00000000000a';

@@ -30,7 +30,8 @@
 // (docs/providers/codex.md, "Forks and replayed history"; CHANGELOG 0.9.25): events stamped before
 // the child's session_meta are replay, and so is a re-stamped burst right after it, each event
 // within one second of the previous one. A cumulative snapshot lower than the highest replayed one
-// also ends the replay (the parent's totals only grow, so it is the child's own). Cumulative
+// also ends the replay (the parent's totals only grow, so it is the child's own), unless it is the
+// reset Codex writes when a thread hits its context window (see the token_count case). Cumulative
 // token_count snapshots are also keyed by <parent or own id>:<totals>, so an exact replay that
 // escapes the burst rule is still counted once when several rollouts are read together (--days).
 
@@ -273,13 +274,22 @@ export async function parseCodexSession(path, opts = {}) {
         // The parent's cumulative totals never go down, so a snapshot below the highest replayed one
         // is the child's own usage starting from zero, whatever its timestamp says (a clock that
         // stepped back can stamp it before session_meta). That ends the replay.
-        const tt = info.total_token_usage ? Number(info.total_token_usage.total_tokens) : NaN;
+        // One exception: when a thread hits its context window, Codex overwrites the totals with
+        // {total_tokens: <window>, everything else 0} and later responses add to that
+        // (codex-rs/protocol/src/protocol.rs, TokenUsageInfo::fill_to_context_window, called via
+        // set_total_tokens_full on ContextWindowExceeded). Such a reset is not a response, and
+        // during a replay it restarts the parent's totals instead of ending the replay.
+        const tu = info.total_token_usage;
+        const tt = tu ? Number(tu.total_tokens) : NaN;
+        const reset = !!tu && tt > 0 && ['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens'].every((k) => !nn(tu[k]));
         if (replayed && replay && Number.isFinite(tt)) {
-          if (replay.maxTotal != null && tt < replay.maxTotal) {
+          if (reset) replay.maxTotal = tt;
+          else if (replay.maxTotal != null && tt < replay.maxTotal) {
             replay = null;
             replayed = false;
           } else replay.maxTotal = Math.max(replay.maxTotal ?? 0, tt);
         }
+        if (reset) return;
         if (replayed) {
           s.replayedCalls++;
           return;
