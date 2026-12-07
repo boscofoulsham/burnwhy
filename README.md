@@ -7,6 +7,8 @@ npx burnwhy          # newest session in this project
 npx burnwhy --demo   # try it on the example session that ships with it
 ```
 
+**Want to try it?** Follow the [Quick start](#quick-start-about-3-minutes).
+
 What you get that usage meters, and codeburn, don't give you:
 
 - **An exact ledger by file and by command.** Every token the API reported, for every request, is assigned to one cause, such as `npm test` or `Read src/routes/orders.ts`. The causes add up to the reported total exactly. Anything that stays in context is charged again on each later request, and burnwhy counts that too.
@@ -70,20 +72,82 @@ The last line could not be parsed and was skipped (a session still being written
 
 The two fixes cut off at the bottom are the cache expiry after a 9-minute pause (64k tokens written to cache again) and the compaction.
 
-## Quickstart
+## Quick start (about 3 minutes)
 
-Needs Node 22 or newer. Run it inside a project you've used Claude Code or Codex in:
+You need: [Node.js](https://nodejs.org/) 22 or newer, and a terminal. No API key and no account. burnwhy reads files already on your machine and sends nothing anywhere.
+
+### 1. Check Node
 
 ```bash
-cd ~/code/my-project
-npx burnwhy                     # the newest session in this project
+node -v
+```
+
+You should see `v22.` or higher. If not, install the current LTS from [nodejs.org](https://nodejs.org/en/download).
+
+### 2. Get burnwhy
+
+Open a terminal (on a Mac: Spotlight, then type "Terminal"; on Windows: Start menu, then "PowerShell") and run:
+
+```bash
+git clone https://github.com/boscofoulsham/burnwhy.git
+cd burnwhy
+npm install
+```
+
+It has no dependencies, so install takes a second. If you would rather not clone, skip this step and put `npx` in front of each command below, as in `npx burnwhy --demo`.
+
+### 3. Try it on the example session
+
+```bash
+node bin/burnwhy.js --demo --fixes 2
+```
+
+You should see a report that starts like this (real output, from the made-up example session in `examples/`):
+
+```text
+burnwhy  Claude Code session 4f1c2d9e  shop-api  2026-11-30 14:02 (17m)
+claude-sonnet-4-5-20250929 · 16 requests · 1 subagent · 1 compaction
+
+1.4M tokens: 1.22M cache read · 167k cache write · 183 uncached input · 9.7k output
+```
+
+Below that you get the top causes and the fixes, as in [What it looks like](#what-it-looks-like).
+
+### 4. Run it on your own session
+
+Go to a project you have used Claude Code or Codex in, and run it there:
+
+```bash
+cd ~/code/YOUR-PROJECT
+node ~/path/to/burnwhy/bin/burnwhy.js
+```
+
+Replace `~/path/to/burnwhy` with the folder you cloned in step 2. (With `npx`, this is just `npx burnwhy`.) It reports on the newest session in that project.
+
+More ways to run it:
+
+```bash
 npx burnwhy --session 4f1c2d9e  # one session (id, id prefix, or path to the .jsonl)
 npx burnwhy --days 7            # every session in the last week, all projects
 ```
 
 Other options: `--demo` to try it without sessions of your own, `--json` for scripts, `--cost` for dollar estimates, `--top 10`, `--fixes 10`, `--big 2000` (flag smaller outputs), `--agent codex`, `--project <dir>`. `npx burnwhy --help` lists them all.
 
-Nothing is sent anywhere. burnwhy only reads files under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR`) and `~/.codex/sessions` and `~/.codex/archived_sessions` (or `$CODEX_HOME`), and it never writes to them.
+burnwhy only reads files under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR`) and `~/.codex/sessions` and `~/.codex/archived_sessions` (or `$CODEX_HOME`), and it never writes to them.
+
+### If something goes wrong
+
+| What you see | Why | Fix |
+| --- | --- | --- |
+| `burnwhy: no Claude Code or Codex session found for ...` | No session recorded for that folder. | Run it from a project you have used Claude Code or Codex in, or try `--days 7`, or `--demo`. |
+| `burnwhy: no session "4f1c2d9e" under ...` | That id is not in your session folders. | Check the id, or pass the path to the `.jsonl` file. |
+| `burnwhy  last 7 days: 0 sessions across 0 projects` | No sessions in that window. | Widen it, for example `--days 30`. |
+| `burnwhy: Unknown option '--...'` | A typo in a flag. | Run `npx burnwhy --help` for the list. |
+| `command not found: node` or `npm` | Node is not installed. | Install it from [nodejs.org](https://nodejs.org/en/download), then open a new terminal. |
+| `Cannot find module` or `no such file` when running `node bin/burnwhy.js` | You are not in the burnwhy folder. | `cd` into the folder you cloned, or use `npx burnwhy`. |
+| Colours look odd or show as symbols | Your terminal does not support them. | Add `--no-color`, or set `NO_COLOR=1`. |
+
+Want to know how the numbers are worked out? See [How it works](#how-it-works) and [Limits](#limits).
 
 ## How it works
 
