@@ -74,7 +74,7 @@ The two fixes cut off at the bottom are the cache expiry after a 9-minute pause 
 
 ## Quick start (about 3 minutes)
 
-You need: [Node.js](https://nodejs.org/) 22 or newer, and a terminal. No API key and no account. burnwhy reads files already on your machine and sends nothing anywhere.
+Needs Node 22 or newer ([Node.js](https://nodejs.org/)) and a terminal. No API key and no account. burnwhy reads files already on your machine and sends nothing anywhere.
 
 ### 1. Check Node
 
