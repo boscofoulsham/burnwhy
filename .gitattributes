@@ -1,0 +1,2 @@
+# Snapshots are compared byte for byte with the CLI output, which always uses LF.
+test/snapshots/*.txt text eol=lf

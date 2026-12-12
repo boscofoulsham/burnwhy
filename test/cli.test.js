@@ -21,6 +21,45 @@ let BASE, HOME, PROJECT, EMPTY;
 const RAW_CLAUDE = join(ROOT, 'examples', 'claude', 'projects', '-home-dev-shop-api', `${EXP.claude.id}.jsonl`);
 const RAW_CODEX = join(FIX, 'codex', 'sessions', '2026', '11', '30', `rollout-2026-11-30T15-10-02-${EXP.codex.id}.jsonl`);
 
+/**
+ * Replaces a path in a JSONL transcript with another, escaped right for every level it sits at.
+ * A Codex function_call keeps its arguments as a JSON string inside the JSON line, so a Windows
+ * path there needs escaping twice; escaping it once (as a plain text replace would) leaves
+ * `"D:\a\..."` in the arguments, which is not valid JSON, and the command is lost.
+ * Lines that are not JSON (the deliberately cut-off last line) get a plain once-escaped replace.
+ */
+function rewritePath(text, from, to) {
+  const swap = (v) => {
+    if (typeof v === 'string') {
+      if (/^\s*[{[]/.test(v) && v.includes(from)) {
+        try {
+          return JSON.stringify(swap(JSON.parse(v)));
+        } catch {
+          /* not JSON after all */
+        }
+      }
+      return v.split(from).join(to);
+    }
+    if (Array.isArray(v)) return v.map(swap);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, swap(x)]));
+    return v;
+  };
+  const esc = JSON.stringify(to).slice(1, -1);
+  return text
+    .split('\n')
+    .map((line) => {
+      const cr = line.endsWith('\r') ? '\r' : '';
+      const body = cr ? line.slice(0, -1) : line;
+      if (!body.includes(from)) return line;
+      try {
+        return JSON.stringify(swap(JSON.parse(body))) + cr;
+      } catch {
+        return body.split(from).join(esc) + cr;
+      }
+    })
+    .join('\n');
+}
+
 function copyTree(src, dst, transform) {
   for (const e of readdirSync(src, { withFileTypes: true })) {
     const s = join(src, e.name);
@@ -40,9 +79,8 @@ before(() => {
   EMPTY = join(BASE, 'work', 'empty-project');
   mkdirSync(PROJECT, { recursive: true });
   mkdirSync(EMPTY, { recursive: true });
-  // point the fixture sessions at our temp project (JSON-escaped, so Windows paths work)
-  const esc = JSON.stringify(PROJECT).slice(1, -1);
-  const rewrite = (text) => text.split('/home/dev/shop-api').join(esc);
+  // point the fixture sessions at our temp project
+  const rewrite = (text) => rewritePath(text, '/home/dev/shop-api', PROJECT);
   const claudeProj = join(HOME, '.claude', 'projects', encodeProjectDir(PROJECT));
   mkdirSync(claudeProj, { recursive: true });
   copyTree(join(FIX, '..', '..', 'examples', 'claude', 'projects', '-home-dev-shop-api'), claudeProj, rewrite);
@@ -73,7 +111,11 @@ function snapshot(name, text) {
     writeFileSync(p, text);
     return;
   }
-  assert.equal(text, readFileSync(p, 'utf8'), `snapshot ${name} changed; rerun with UPDATE_SNAPSHOTS=1 if intended`);
+  // git can check the snapshot out with CRLF line endings (core.autocrlf on Windows); .gitattributes
+  // pins it to LF, and the saved side is normalised too in case a checkout ignores that. The CLI's
+  // own output is compared as is, so a stray \r in the report still fails.
+  const want = readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(text, want, `snapshot ${name} changed; rerun with UPDATE_SNAPSHOTS=1 if intended`);
 }
 
 test('npx burnwhy: newest session for this folder, full report matches the snapshot', () => {
@@ -145,6 +187,28 @@ test('Codex session by id prefix', () => {
   const raw = run(['--session', RAW_CODEX]);
   assert.equal(raw.code, 0, raw.err);
   snapshot('codex-session.txt', raw.out);
+});
+
+test('fixture rewrite keeps Codex tool arguments valid JSON for a Windows project path', () => {
+  // On Windows the temp project is D:\a\...; a once-escaped replace broke the arguments string,
+  // so the CLI saw no command and reported "exec_command" instead of "cargo test".
+  const win = 'D:\\a\\_temp\\burnwhy-e2e-x\\work\\shop-api';
+  const text = readFileSync(RAW_CODEX, 'utf8');
+  for (const t of [text, text.replace(/\r?\n/g, '\r\n')]) {
+    const out = rewritePath(t, '/home/dev/shop-api', win);
+    let calls = 0;
+    for (const line of out.split('\n')) {
+      if (!line.trim()) continue;
+      assert.ok(!line.endsWith('\r') || t.includes('\r\n'), 'line endings kept');
+      const o = JSON.parse(line);
+      if (o.payload && o.payload.type === 'function_call') {
+        calls++;
+        assert.equal(JSON.parse(o.payload.arguments).workdir, win);
+      }
+      if (o.payload && typeof o.payload.cwd === 'string') assert.equal(o.payload.cwd, win);
+    }
+    assert.equal(calls, 5);
+  }
 });
 
 test('--days 7 aggregates every session and counts each response once', () => {
