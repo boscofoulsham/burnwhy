@@ -11,7 +11,7 @@ import { parseClaudeSession } from '../src/claude.js';
 import { parseCodexSession } from '../src/codex.js';
 import { attribute } from '../src/attribute.js';
 import { detectAll } from '../src/patterns.js';
-import { commandLabel, shellReadPath, unwrapShell } from '../src/session.js';
+import { commandLabel, shellReadPath, unwrapShell, shortPath } from '../src/session.js';
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
 const EXP = JSON.parse(readFileSync(join(FIX, 'expected.json'), 'utf8'));
@@ -42,8 +42,8 @@ test('windows: Codex argv wrappers unwrap to the command that ran', () => {
   ];
   for (const [cmd, want] of cases) assert.equal(commandLabel(cmd), want, JSON.stringify(cmd));
   // a script file or an unknown flag is not unwrapped: there is no inline script to label
-  assert.equal(commandLabel(['powershell.exe', '-File', 'build.ps1']), 'powershell.exe');
-  assert.equal(commandLabel(['cmd.exe', '/k', 'npm test']), 'cmd.exe');
+  assert.equal(commandLabel(['powershell.exe', '-File', 'build.ps1']), 'powershell');
+  assert.equal(commandLabel(['cmd.exe', '/k', 'npm test']), 'cmd');
 });
 
 test('windows: wrappers inside a command string, PowerShell setup steps and CRLF', () => {
@@ -75,6 +75,47 @@ test('windows: PowerShell Get-Content and wrapped reads count as file reads', ()
   assert.equal(shellReadPath(['powershell.exe', '-File', 'read.ps1']), null);
 });
 
+test('windows: quoted paths with spaces, colon parameters and (Get-Content ...)[range] are reads', () => {
+  assert.equal(shellReadPath('Get-Content -Path "C:\\Users\\Jane Doe\\app\\a.rs"'), 'C:\\Users\\Jane Doe\\app\\a.rs');
+  assert.equal(shellReadPath("Get-Content 'src\\my file.rs' -TotalCount 200"), 'src\\my file.rs');
+  assert.equal(shellReadPath("gc -LiteralPath 'C:\\Users\\Jane Doe\\a.rs' -Raw"), 'C:\\Users\\Jane Doe\\a.rs');
+  assert.equal(shellReadPath(['powershell.exe', '-Command', 'Get-Content -Path "C:\\Users\\dev\\my app\\src\\main.rs"']), 'C:\\Users\\dev\\my app\\src\\main.rs');
+  assert.equal(shellReadPath('Get-Content -Path:src\\a.rs'), 'src\\a.rs');
+  assert.equal(shellReadPath('gc -LiteralPath:"C:\\a b\\x.rs"'), 'C:\\a b\\x.rs');
+  assert.equal(shellReadPath('(Get-Content src\\a.rs)[0..50]'), 'src\\a.rs');
+  assert.equal(shellReadPath("cat 'src/my file.ts'"), 'src/my file.ts');
+  assert.equal(shellReadPath('Get-Content "a b.rs" "c.rs"'), null, 'two files');
+  // the same file, quoted with spaces, groups as one path relative to the project
+  assert.equal(shortPath(shellReadPath('Get-Content -Path "C:\\Users\\Jane Doe\\app\\src\\a.rs"'), 'C:\\Users\\Jane Doe\\app'), 'src/a.rs');
+});
+
+test('windows: PowerShell preambles, npm.cmd, the call operator and quoted program paths', () => {
+  assert.equal(commandLabel("$ErrorActionPreference = 'Stop'; cargo test"), 'cargo test');
+  assert.equal(commandLabel('$ProgressPreference="SilentlyContinue"; npm test'), 'npm test');
+  assert.equal(commandLabel('npm.cmd run build'), 'npm run build');
+  assert.equal(commandLabel('cargo.exe test'), 'cargo test');
+  assert.equal(commandLabel("& 'C:\\tools\\npm.cmd' test"), 'npm test');
+  assert.equal(commandLabel(['cmd.exe', '/c', '"C:\\Program Files\\nodejs\\npm.cmd" test']), 'npm test');
+  // a quoted executable path with spaces in front of the wrapper flags
+  assert.equal(commandLabel('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "npm test"'), 'npm test');
+  // a command chained after a quoted script ran too; the label is the first real command
+  assert.equal(commandLabel('bash -lc "npm test" && echo ok'), 'npm test');
+  assert.equal(commandLabel("pwsh -c 'npm test' ; echo done"), 'npm test');
+  assert.equal(unwrapShell('bash -lc "npm test" && echo ok'), 'npm test && echo ok');
+  assert.equal(commandLabel('bash -lc "cd app" && npm test'), 'npm test');
+  // POSIX paths keep their full form, as before
+  assert.equal(commandLabel('/usr/bin/python3 -m pytest'), '/usr/bin/python3');
+  assert.equal(commandLabel('./gradlew test'), './gradlew test');
+});
+
+test('windows: bash -c (not only -lc) and wrappers nested in argv', () => {
+  assert.equal(commandLabel(['bash', '-c', 'npm test']), 'npm test');
+  assert.equal(shellReadPath(['bash', '-c', 'cat src/a.ts']), 'src/a.ts');
+  assert.equal(shellReadPath("sh -c 'cat src/a.ts'"), 'src/a.ts');
+  assert.equal(commandLabel(['bash', '-c', "sh -c 'npm test'"]), 'npm test');
+  assert.equal(commandLabel(['cmd.exe', '/c', 'powershell -NoProfile -Command "cargo test"']), 'cargo test');
+});
+
 test('windows: CRLF transcripts give exactly the same report as LF (Claude Code and Codex)', async () => {
   for (const [name, src, parse] of [
     ['claude', MAIN, parseClaudeSession],
@@ -99,7 +140,7 @@ test('windows: CRLF transcripts give exactly the same report as LF (Claude Code 
 // PowerShell (argv form from the shell tool, string form from exec_command), Get-Content reads,
 // and CRLF line endings. It must group the same way as the macOS/Linux original.
 function windowsRollout() {
-  const WIN = 'C:\\Users\\dev\\shop-api';
+  const WIN = 'C:\\Users\\Jane Doe\\shop-api';
   let n = 0;
   const lines = lf(CODEX)
     .split('\n')
@@ -118,7 +159,7 @@ function windowsRollout() {
             delete args.cmd;
             args.command = ['powershell.exe', '-NoProfile', '-Command', 'cargo test'];
           } else args.cmd = 'powershell.exe -Command "cargo test"';
-        } else if (/^sed -n 1,400p src\/invoice\.rs$/.test(args.cmd)) args.cmd = 'Get-Content src\\invoice.rs -TotalCount 400';
+        } else if (/^sed -n 1,400p src\/invoice\.rs$/.test(args.cmd)) args.cmd = `Get-Content -Path "${WIN}\\src\\invoice.rs" -TotalCount 400`;
         p.arguments = JSON.stringify(args);
       }
       return JSON.stringify(o);
@@ -132,7 +173,7 @@ test('windows: a Codex rollout written on Windows groups shell calls and reads l
   const W = attribute(await parseCodexSession(p));
   const L = attribute(await parseCodexSession(CODEX));
   assert.equal(W.session.badLines, 0);
-  assert.equal(W.session.cwd, 'C:\\Users\\dev\\shop-api');
+  assert.equal(W.session.cwd, 'C:\\Users\\Jane Doe\\shop-api');
   assert.equal(W.totals.all, L.totals.all);
   const keys = (X) => X.causes.map((c) => c.key);
   for (const want of ['shell|cargo test', 'read|src/invoice.rs']) {

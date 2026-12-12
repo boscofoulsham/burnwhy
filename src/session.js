@@ -208,8 +208,11 @@ export function unwrapShell(cmd) {
     const k = scriptStart(head.map((h) => h.w));
     if (k < 0) break;
     let rest = cmd.slice(head[k].end).trim();
+    // a quoted script loses its quotes; anything chained after it (`bash -lc "npm test" && echo ok`)
+    // stays, as it ran too
     const q = rest[0];
-    if ((q === '"' || q === "'") && rest.length >= 2 && rest.endsWith(q) && !rest.slice(1, -1).includes(q)) rest = rest.slice(1, -1);
+    const j = q === '"' || q === "'" ? rest.indexOf(q, 1) : -1;
+    if (j > 0 && (j === rest.length - 1 || /\s/.test(rest[j + 1]))) rest = rest.slice(1, j) + rest.slice(j + 1);
     cmd = rest;
   }
   return typeof cmd === 'string' ? cmd.replace(PS_UTF8_PREFIX, '') : null;
@@ -225,16 +228,25 @@ export function commandLabel(cmd) {
   let segs = cmd.split(/&&|\|\||;|\r?\n/).map((x) => x.trim()).filter(Boolean);
   // setup steps that are not the command itself: changing folder, setting variables (POSIX shells,
   // PowerShell's Set-Location/sl/Push-Location and $env:NAME = ..., cmd.exe's cd /d and set)
-  segs = segs.filter((x) => !/^(cd|chdir|pushd|export|set|source|\.|set-location|sl|push-location)(\s|$)/i.test(x) && !/^\$env:\w+\s*=/i.test(x));
-  let seg = (segs[0] || cmd.trim()).split('|')[0].trim();
-  let words = seg.split(/\s+/).filter(Boolean);
+  segs = segs.filter((x) => !/^(cd|chdir|pushd|export|set|source|\.|set-location|sl|push-location)(\s|$)/i.test(x) && !/^\$[\w:]+\s*=/.test(x));
+  // PowerShell's call operator (`& 'C:\\tools\\npm.cmd' test`) is not part of the command
+  let seg = (segs[0] || cmd.trim()).split('|')[0].trim().replace(/^&\s*/, '');
+  let words;
+  if (/^["']/.test(seg)) {
+    // a quoted program path can hold spaces: "C:\\Program Files\\nodejs\\npm.cmd" test
+    const h = headWords(seg, 1)[0];
+    words = [h.w, ...seg.slice(h.end).split(/\s+/).filter(Boolean)];
+  } else words = seg.split(/\s+/).filter(Boolean);
   while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
   if (words[0] === 'sudo' || words[0] === 'time' || words[0] === 'timeout') {
     words.shift();
     if (words[0] && /^\d/.test(words[0])) words.shift();
   }
   if (!words.length) return '(command)';
-  const w0 = words[0].replace(/^["']|["']$/g, '');
+  let w0 = words[0].replace(/^["']|["']$/g, '');
+  // Windows: a full path to the program, and npm.cmd / cargo.exe / build.ps1 name the same command
+  if (WIN.test(w0)) w0 = w0.split(/[\\/]/).pop();
+  w0 = w0.replace(/\.(cmd|bat|exe|ps1)$/i, '');
   const out = [w0];
   const isWord = (w) => w && /^[A-Za-z][\w:.-]*$/.test(w);
   if (PKG_RUNNERS.has(w0) && isWord(words[1])) {
@@ -250,9 +262,14 @@ export function commandLabel(cmd) {
 export function shellReadPath(cmd) {
   cmd = unwrapShell(cmd);
   if (typeof cmd !== 'string') return null;
-  const s = cmd.trim().split('|')[0].trim();
+  let s = cmd.trim().split('|')[0].trim();
+  // PowerShell: (Get-Content src\\a.rs)[0..50] reads one file and keeps some lines
+  const sub = /^\(\s*((?:get-content|gc)\s[^()]*?)\s*\)\s*(\[[^\]]*\])?$/i.exec(s);
+  if (sub) s = sub[1];
   if (/[;&><`$]/.test(s)) return null;
-  const words = s.split(/\s+/);
+  // quotes group a path with spaces ("C:\\Users\\Jane Doe\\a.rs") and are removed
+  const words = headWords(s, Infinity).map((h) => h.w);
+  if (!words.length) return null;
   const bin = words[0];
   if (/^(get-content|gc)$/i.test(bin)) return psReadPath(words.slice(1));
   if (!/^(cat|head|tail|sed|nl|less|more|bat)$/.test(bin)) return null;
@@ -272,7 +289,9 @@ function psReadPath(args) {
   const files = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (PS_PATH_PARAMS.test(a)) files.push(args[++i]);
+    const colon = /^-(path|literalpath|pspath|lp):(.+)$/i.exec(a);
+    if (colon) files.push(colon[2]);
+    else if (PS_PATH_PARAMS.test(a)) files.push(args[++i]);
     else if (PS_VALUE_PARAMS.test(a)) i++;
     else if (PS_SWITCH_PARAMS.test(a)) continue;
     else if (a.startsWith('-')) return null;
