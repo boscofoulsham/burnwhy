@@ -124,19 +124,108 @@ export function shortPath(p, cwd) {
 
 const PKG_RUNNERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx', 'uv', 'poetry', 'pipenv', 'cargo', 'go', 'make', 'docker', 'git', 'kubectl', 'gradle', './gradlew', 'mvn', 'dotnet', 'mix', 'bundle', 'python', 'python3', 'node', 'deno']);
 
+// ---------- shell wrappers ----------
+// Codex keeps the shell wrapper in the rollout. On macOS and Linux that is ["bash","-lc","<script>"];
+// on Windows it is PowerShell or cmd.exe, often with a full path to the executable:
+//   ["powershell.exe","-Command","..."], ["pwsh","-NoProfile","-Command","..."],
+//   ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe","-Command","..."],
+//   ["cmd.exe","/c","..."], ["C:\\Program Files\\Git\\bin\\bash.exe","-lc","..."]
+// Shapes and accepted flags follow Codex's own unwrapping, extract_powershell_command and
+// extract_bash_command in openai/codex codex-rs/shell-command/src/powershell.rs and bash.rs
+// (main branch, fetched 2026-12-12), and the cmd.exe /c form reported in openai/codex#9581.
+// Codex can also put a UTF-8 console line before a PowerShell script (UTF8_OUTPUT_PREFIX there).
+// The same wrappers can appear inside a single command string, so both forms are unwrapped.
+const PS_UTF8_PREFIX = /^\s*try\s*\{\s*\[Console\]::OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8\s*\}\s*catch\s*\{\s*\}\s*/i;
+const PS_SWITCHES = new Set(['-nologo', '-noprofile', '-noninteractive', '-nop', '-noni']);
+
+/** "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -> "pwsh"; "/bin/bash" -> "bash". */
+function shellName(word) {
+  return String(word).split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+}
+
+/** Index of the word after which the wrapped script starts, or -1 if words[0] is not a wrapper. */
+function scriptStart(words) {
+  const sh = shellName(words[0] ?? '');
+  if (/^(ba|z)?sh$/.test(sh)) return /^-l?c$/.test(words[1] ?? '') ? 1 : -1;
+  if (sh === 'powershell' || sh === 'pwsh') {
+    for (let i = 1; i < words.length; i++) {
+      const f = words[i].toLowerCase();
+      if (f === '-command' || f === '-c') return i;
+      if (f === '-executionpolicy' || f === '-ep') i++;
+      else if (!PS_SWITCHES.has(f)) return -1;
+    }
+    return -1;
+  }
+  if (sh === 'cmd') {
+    for (let i = 1; i < words.length; i++) {
+      if (/^\/c$/i.test(words[i])) return i;
+      if (!/^\/[a-z]$/i.test(words[i]) || /^\/k$/i.test(words[i])) return -1;
+    }
+  }
+  return -1;
+}
+
+/** The first few words of a command string (quotes group, and are removed), with where each ends. */
+function headWords(s, n) {
+  const out = [];
+  let i = 0;
+  while (out.length < n) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    let w = '';
+    while (i < s.length && !/\s/.test(s[i])) {
+      const q = s[i];
+      if (q === '"' || q === "'") {
+        const j = s.indexOf(q, i + 1);
+        const end = j < 0 ? s.length : j;
+        w += s.slice(i + 1, end);
+        i = j < 0 ? s.length : j + 1;
+      } else {
+        w += q;
+        i++;
+      }
+    }
+    out.push({ w, end: i });
+  }
+  return out;
+}
+
+/**
+ * The script a shell call actually ran, with any bash/PowerShell/cmd.exe wrapper removed.
+ * Arrays (Codex argv) and strings both work; anything else returns null.
+ */
+export function unwrapShell(cmd) {
+  for (let depth = 0; depth < 3; depth++) {
+    if (Array.isArray(cmd)) {
+      const words = cmd.map((x) => String(x ?? ''));
+      const k = scriptStart(words);
+      cmd = k >= 0 ? words.slice(k + 1).join(' ') : words.join(' ');
+      if (k < 0) break;
+      continue;
+    }
+    if (typeof cmd !== 'string') return null;
+    const head = headWords(cmd, 8);
+    const k = scriptStart(head.map((h) => h.w));
+    if (k < 0) break;
+    let rest = cmd.slice(head[k].end).trim();
+    const q = rest[0];
+    if ((q === '"' || q === "'") && rest.length >= 2 && rest.endsWith(q) && !rest.slice(1, -1).includes(q)) rest = rest.slice(1, -1);
+    cmd = rest;
+  }
+  return typeof cmd === 'string' ? cmd.replace(PS_UTF8_PREFIX, '') : null;
+}
+
 /**
  * Normalises a shell command to a short, stable label so repeated runs group together:
  * "cd app && FOO=1 npm run test -- --watch=false | tee log" -> "npm run test".
  */
 export function commandLabel(cmd) {
-  if (Array.isArray(cmd)) {
-    // Codex argv form: ["bash","-lc","<script>"]
-    if (cmd.length >= 3 && /(^|\/)(ba|z)?sh$/.test(cmd[0]) && /^-l?c$/.test(cmd[1])) cmd = cmd.slice(2).join(' ');
-    else cmd = cmd.join(' ');
-  }
+  cmd = unwrapShell(cmd);
   if (typeof cmd !== 'string') return '(command)';
-  let segs = cmd.split(/&&|\|\||;|\n/).map((x) => x.trim()).filter(Boolean);
-  segs = segs.filter((x) => !/^(cd|pushd|export|set|source|\.)\s/.test(x) && !/^cd$/.test(x));
+  let segs = cmd.split(/&&|\|\||;|\r?\n/).map((x) => x.trim()).filter(Boolean);
+  // setup steps that are not the command itself: changing folder, setting variables (POSIX shells,
+  // PowerShell's Set-Location/sl/Push-Location and $env:NAME = ..., cmd.exe's cd /d and set)
+  segs = segs.filter((x) => !/^(cd|chdir|pushd|export|set|source|\.|set-location|sl|push-location)(\s|$)/i.test(x) && !/^\$env:\w+\s*=/i.test(x));
   let seg = (segs[0] || cmd.trim()).split('|')[0].trim();
   let words = seg.split(/\s+/).filter(Boolean);
   while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
@@ -159,19 +248,37 @@ export function commandLabel(cmd) {
 
 /** If a shell command is just reading one file (cat/head/tail/sed -n/nl/less), return its path. */
 export function shellReadPath(cmd) {
-  if (Array.isArray(cmd)) {
-    if (cmd.length >= 3 && /(^|\/)(ba|z)?sh$/.test(cmd[0]) && /^-l?c$/.test(cmd[1])) cmd = cmd.slice(2).join(' ');
-    else cmd = cmd.join(' ');
-  }
+  cmd = unwrapShell(cmd);
   if (typeof cmd !== 'string') return null;
   const s = cmd.trim().split('|')[0].trim();
   if (/[;&><`$]/.test(s)) return null;
   const words = s.split(/\s+/);
   const bin = words[0];
+  if (/^(get-content|gc)$/i.test(bin)) return psReadPath(words.slice(1));
   if (!/^(cat|head|tail|sed|nl|less|more|bat)$/.test(bin)) return null;
   if (bin === 'sed' && !(words[1] === '-n')) return null;
   const files = words.slice(1).filter((w, i, a) => !w.startsWith('-') && !(bin === 'sed' && a[i - 1] === '-n') && !/^\d+$/.test(w) && !(i > 0 && /^-(n|c)$/.test(a[i - 1])));
   if (files.length !== 1) return null;
+  return files[0].replace(/^["']|["']$/g, '');
+}
+
+// PowerShell's Get-Content (alias gc) reading one file, e.g. `Get-Content src\app.ts -TotalCount 200`.
+// Parameters: https://learn.microsoft.com/powershell/module/microsoft.powershell.management/get-content
+const PS_PATH_PARAMS = /^-(path|literalpath|pspath|lp)$/i;
+const PS_VALUE_PARAMS = /^-(totalcount|head|first|tail|last|readcount|encoding|delimiter|stream)$/i;
+const PS_SWITCH_PARAMS = /^-(raw|wait|force|asbytestream)$/i;
+
+function psReadPath(args) {
+  const files = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (PS_PATH_PARAMS.test(a)) files.push(args[++i]);
+    else if (PS_VALUE_PARAMS.test(a)) i++;
+    else if (PS_SWITCH_PARAMS.test(a)) continue;
+    else if (a.startsWith('-')) return null;
+    else files.push(a);
+  }
+  if (files.length !== 1 || !files[0] || /[*?,]/.test(files[0])) return null;
   return files[0].replace(/^["']|["']$/g, '');
 }
 
