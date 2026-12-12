@@ -87,7 +87,9 @@ test('round10: a PDF already in context at the switch: the footer says hidden co
   const { L } = await claude({ seed: 1, model: SN, ratio: 1.1, steps });
   const c = L.calibration;
   assert.deepEqual([c.tokenizerSwitchesSkipped, c.tokenizerSwitchesSkippedArrive, c.tokenizerSwitchesSkippedImage], [1, 0, 0]);
-  assert.match(footer(L), /\(the published ratio; the one switch came while a PDF or an image whose real size the transcript does not show was in context, so it could not be measured\)\. The switch was to the newer tokenizer: if the real ratio is higher, the difference is mostly found as content the transcript does not show; if it is lower, it comes out of that content first and the rest is spread over the other causes\./);
+  // builder, round 11: with hidden content already in context the difference can go either way (R11-L1)
+  assert.match(footer(L), /\(the published ratio; the one switch came while a PDF or an image whose real size the transcript does not show was in context, so it could not be measured\)\. With that content already in context, the difference mixes with that content's own error, so it can raise or lower that content's share and the other causes' either way\./);
+  assert.doesNotMatch(footer(L), /comes out of that content first|The switch was/);
 });
 
 test('round10: switches skipped for different reasons and in both directions: the footer gives no one reason, and both directions', async () => {
@@ -99,7 +101,8 @@ test('round10: switches skipped for different reasons and in both directions: th
   assert.deepEqual([c.tokenizerSwitchesSkipped, c.tokenizerSwitchesSkippedArrive, c.tokenizerSwitchesSkippedImage], [3, 1, 1]);
   const text = footer(L);
   assert.equal(c.tokenizerSwitchesSkippedUp, 2);
-  assert.match(text, /\(the published ratio; every switch came with an image or PDF, or while content the transcript does not show was in context, so they could not be measured\)\. After a switch to the newer tokenizer, if the real ratio is higher, the difference is mostly found as content the transcript does not show, and if it is lower, it comes out of that content first and the rest is spread over the other causes; after a switch to the older one, the other way round\./);
+  // builder, round 11: one of the three had hidden content in context, which the footer now words apart (R11-L1)
+  assert.match(text, /\(the published ratio; every switch came with an image or PDF, or while content the transcript does not show was in context, so they could not be measured\)\. Where a switch came with an image or PDF, or while only images of unknown size were in context: after a switch to the newer tokenizer, if the real ratio is higher, the difference is mostly found as content the transcript does not show, and if it is lower, it comes out of that content first and the rest is spread over the other causes; after a switch to the older one, the other way round\. Where other content the transcript does not show was already in context, the difference mixes with that content's own error, so it can raise or lower that content's share and the other causes' either way\./);
   assert.doesNotMatch(text, /whose real size|The switch was|Every switch was/);
 });
 

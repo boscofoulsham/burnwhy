@@ -162,27 +162,34 @@ function costLine(p, cost, st) {
 }
 
 // Why the switches were not measured, and where a difference between the real ratio and the
-// published one goes (src/attribute.js, tokenizerScales). That depends on the way each switch went,
-// not on what blocked it: a real ratio above the published one after a switch to the newer
+// published one goes (src/attribute.js, tokenizerScales). For a switch blocked by content arriving
+// with it, or by images of unknown size in context with nothing hidden carried, that depends on
+// the way the switch went: a real ratio above the published one after a switch to the newer
 // tokenizer (below it after a switch to the older one) makes the input jump by more than the content
 // explains, which is mostly found as content the transcript does not show; the other way, the jump
 // is smaller, which comes out of such content already found, and the rest is spread over the other
-// causes. The note only says a size is not shown for documents and images of unknown size, and
-// names them only when every switch came with or after one.
+// causes. For a switch with hidden content already in context, the difference mixes with that
+// content's own error and can go either way (burnwhy.review11.md, R11-L1). The note only says a
+// size is not shown for documents and images of unknown size, and names them only when every
+// switch came with or while one was in context.
 function skippedSwitches(c) {
   const n = c.tokenizerSwitchesSkipped, arrive = c.tokenizerSwitchesSkippedArrive || 0, image = c.tokenizerSwitchesSkippedImage || 0;
   const unknown = c.tokenizerSwitchesSkippedArriveUnknown || 0, up = c.tokenizerSwitchesSkippedUp || 0;
+  const hidden = n - arrive - image; // with hidden content carried into the switch
   const one = n === 1;
   let why;
   if (image === n) why = 'came while images whose size the transcript does not show were in context';
-  else if (arrive === n) why = unknown === n ? `came with a PDF or an image whose real size the transcript does not show` : unknown === 0 ? `came with ${one ? 'an image' : 'images'}` : 'came with images or PDFs';
-  else if (!arrive && !image) why = c.tokenizerSwitchesSkippedDoc === n ? 'came while a PDF or an image whose real size the transcript does not show was in context' : 'came while content the transcript does not show was in context';
+  else if (arrive === n) why = unknown === n ? 'came with a PDF or an image whose real size the transcript does not show' : unknown === 0 ? 'came with an image' : 'came with an image or a PDF';
+  else if (!arrive) why = c.tokenizerSwitchesSkippedDoc === n ? 'came while a PDF or an image whose real size the transcript does not show was in context' : 'came while content the transcript does not show was in context';
   else why = 'came with an image or PDF, or while content the transcript does not show was in context';
   const reason = `${one ? 'the one switch' : 'every switch'} ${why}, so ${one ? 'it' : 'they'} could not be measured`;
   const found = 'the difference is mostly found as content the transcript does not show';
   const spread = 'it comes out of that content first and the rest is spread over the other causes';
+  const mixes = 'the difference mixes with that content\'s own error, so it can raise or lower that content\'s share and the other causes\' either way';
   let where;
-  if (up === n || up === 0) {
+  if (hidden === n) where = `With that content already in context, ${mixes}.`;
+  else if (hidden > 0) where = `Where a switch came with an image or PDF, or while only images of unknown size were in context: after a switch to the newer tokenizer, if the real ratio is higher, ${found}, and if it is lower, ${spread}; after a switch to the older one, the other way round. Where other content the transcript does not show was already in context, ${mixes}.`;
+  else if (up === n || up === 0) {
     const [hi, lo] = up ? ['higher', 'lower'] : ['lower', 'higher'];
     where = `${one ? 'The switch was' : 'Every switch was'} to the ${up ? 'newer' : 'older'} tokenizer: if the real ratio is ${hi}, ${found}; if it is ${lo}, ${spread}.`;
   } else {

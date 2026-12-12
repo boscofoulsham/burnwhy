@@ -82,10 +82,11 @@ export function claudeGen({ home, cwd, sid = '7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c
       carry.push({ label: 'PDF', tok, unscaled: !!st.unscaled });
       if (st.unscaled) uns += tok;
     } else if (st.k === 'shot') {
-      // round 4: a screenshot returned by an MCP tool (image block, optional text), true size st.tok
+      // round 4: a screenshot returned by an MCP tool (image block, optional text), true size st.tok;
+      // its data is cut off (size unknown) unless st.data gives it (builder, round 11)
       const tid = `toolu_01R4sh${n + 1}`;
       call([{ type: 'tool_use', id: tid, name: 'mcp__playwright__browser_take_screenshot', input: {} }]);
-      const content = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo' } }];
+      const content = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: st.data || 'iVBORw0KGgo' } }];
       if (st.text) content.push({ type: 'text', text: words(st.text, 'snap') });
       L.push(env({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: tid, content }] } }));
       const tok = st.tok + (st.text ? (st.dens ?? 0.27) * st.text : 0) + 8;

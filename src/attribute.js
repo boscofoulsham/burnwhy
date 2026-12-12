@@ -489,12 +489,13 @@ export function tokenizerOf(model) {
  * `skipped`, with what blocked them (for the footer, src/render.js): content arriving with the
  * switch (`skippedArrive`, of which `skippedArriveUnknown` brought a document or an image of
  * unknown size), an image of unknown size in context (`skippedImage`), else hidden content in
- * context; and which way they went (`skippedUp`: to the newer tokenizer). The way decides where a
- * difference between the real ratio and the one used goes: a real ratio above it after a switch to
- * the newer tokenizer (or below it after a switch to the older one) makes the input jump by more
- * than the content explains, which is found as hidden content; the other way, the input jumps by
- * less, which comes out of hidden content already found and is otherwise spread over the visible
- * causes.
+ * context; and which way they went (`skippedUp`: to the newer tokenizer). Unless hidden content
+ * was carried into the switch, the way decides where a difference between the real ratio and the
+ * one used goes: a real ratio above it after a switch to the newer tokenizer (or below it after a
+ * switch to the older one) makes the input jump by more than the content explains, which is found
+ * as hidden content; the other way, the input jumps by less, which comes out of hidden content
+ * already found and is otherwise spread over the visible causes. With hidden content carried, the
+ * difference mixes with that content's own error and can go either way.
  */
 export function tokenizerScales(ctx, calls, k, hidden = null) {
   const fam = ctx.map((p) => tokenizerOf(calls[p.c].model));
