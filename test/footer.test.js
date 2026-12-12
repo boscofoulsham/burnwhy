@@ -55,8 +55,9 @@ test('footer: hidden content in context at a switch: the difference is not said 
   // and the README says the same
   const readme = readFileSync(join(import.meta.dirname, '..', 'README.md'), 'utf8').replace(/\s+/g, ' ');
   assert.doesNotMatch(readme, /not on what blocked it/);
-  assert.match(readme, /When the published 1\.3 is used for a switch that came with an image or document, or while only images of unknown size were in context, where a difference from it goes depends on which way the switch went/);
-  assert.match(readme, /When other content the transcript doesn't show was already in context at the switch \(a PDF sent earlier, say\), the difference mixes with that content's own error and can go either way, and the footer says that instead\./);
+  // (builder, R11b-L1: the README's wording is checked in test/footer-sweep.test.js)
+  assert.match(readme, /no hidden content, no earlier PDF, and on a switch to the older tokenizer no image of unknown size/);
+  assert.match(readme, /In every other case \(a PDF sent earlier, say, .* the difference mixes with that content's own error and can go either way, and the footer says that instead\./);
 });
 
 // R11-L2 (M3): a screenshot of known size in context is not a document or an image of unknown size
@@ -88,8 +89,9 @@ test('footer: an image of unknown size at one switch and hidden content at anoth
   const L = await gen4(at({ 5: [{ k: 'shot', tok: 1196 }], 12: [{ k: 'model', model: OPUS48, mult: 1.3 }], 18: [{ k: 'ghost', tok: 15000 }], 26: [{ k: 'model', model: SONNET46, mult: 1 }] }));
   assert.deepEqual(skips(L), [2, 0, 1, 2]);
   const text = footer(L);
-  assert.match(text, /every switch came while a PDF or an image whose real size the transcript does not show was in context, so they could not be measured\)\. Where a switch came with an image or PDF, or while only images of unknown size were in context: after a switch to the newer tokenizer/);
-  assert.match(text, /Where other content the transcript does not show was already in context, the difference mixes/);
+  // builder, R11b-L1: with hidden content at one of them, no direction is named for any
+  assert.match(text, /every switch came while a PDF or an image whose real size the transcript does not show was in context, so they could not be measured\)\. With that content already in context, the difference mixes/);
+  assert.doesNotMatch(text, /The switch was|Every switch was|After a switch to the|Where a switch/);
 });
 
 // R11-L2 (M14, M15): two switches with content arriving, one a known-size PNG and one a PDF

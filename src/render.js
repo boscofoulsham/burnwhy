@@ -162,20 +162,20 @@ function costLine(p, cost, st) {
 }
 
 // Why the switches were not measured, and where a difference between the real ratio and the
-// published one goes (src/attribute.js, tokenizerScales). For a switch blocked by content arriving
-// with it, or by images of unknown size in context with nothing hidden carried, that depends on
-// the way the switch went: a real ratio above the published one after a switch to the newer
-// tokenizer (below it after a switch to the older one) makes the input jump by more than the content
-// explains, which is mostly found as content the transcript does not show; the other way, the jump
-// is smaller, which comes out of such content already found, and the rest is spread over the other
-// causes. For a switch with hidden content already in context, the difference mixes with that
-// content's own error and can go either way (burnwhy.review11.md, R11-L1). The note only says a
-// size is not shown for documents and images of unknown size, and names them only when every
-// switch came with or while one was in context.
+// published one goes (src/attribute.js, tokenizerScales). Fail-safe: the way of the switch is named
+// only when every switch was one where the way alone decides it (`tokenizerSwitchesSkippedSure`):
+// a real ratio above the published one after a switch to the newer tokenizer (below it after a
+// switch to the older one) makes the input jump by more than the content explains, which is mostly
+// found as content the transcript does not show; the other way, the jump is smaller, which comes out
+// of such content already found, and the rest is spread over the other causes. Every other session
+// is told the difference mixes with the error on content the transcript does not show and can go
+// either way (burnwhy.review11.md, R11-L1, R11b-L1; checked by test/footer-sweep.test.js). The note
+// only says a size is not shown for documents and images of unknown size, and names them only when
+// every switch came with or while one was in context.
 function skippedSwitches(c) {
   const n = c.tokenizerSwitchesSkipped, arrive = c.tokenizerSwitchesSkippedArrive || 0, image = c.tokenizerSwitchesSkippedImage || 0;
   const unknown = c.tokenizerSwitchesSkippedArriveUnknown || 0, up = c.tokenizerSwitchesSkippedUp || 0;
-  const hidden = n - arrive - image; // with hidden content carried into the switch
+  const sure = c.tokenizerSwitchesSkippedSure || 0;
   const one = n === 1;
   let why;
   if (image === n) why = 'came while images whose size the transcript does not show were in context';
@@ -187,9 +187,11 @@ function skippedSwitches(c) {
   const spread = 'it comes out of that content first and the rest is spread over the other causes';
   const mixes = 'the difference mixes with that content\'s own error, so it can raise or lower that content\'s share and the other causes\' either way';
   let where;
-  if (hidden === n) where = `With that content already in context, ${mixes}.`;
-  else if (hidden > 0) where = `Where a switch came with an image or PDF, or while only images of unknown size were in context: after a switch to the newer tokenizer, if the real ratio is higher, ${found}, and if it is lower, ${spread}; after a switch to the older one, the other way round. Where other content the transcript does not show was already in context, ${mixes}.`;
-  else if (up === n || up === 0) {
+  if (sure < n) {
+    where = !arrive
+      ? `With that content already in context, ${mixes}.`
+      : `Other content the transcript does not show was also in context${one ? '' : ' at one or more switches'}, and ${mixes}.`;
+  } else if (up === n || up === 0) {
     const [hi, lo] = up ? ['higher', 'lower'] : ['lower', 'higher'];
     where = `${one ? 'The switch was' : 'Every switch was'} to the ${up ? 'newer' : 'older'} tokenizer: if the real ratio is ${hi}, ${found}; if it is ${lo}, ${spread}.`;
   } else {

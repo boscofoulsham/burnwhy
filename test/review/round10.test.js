@@ -101,8 +101,10 @@ test('round10: switches skipped for different reasons and in both directions: th
   assert.deepEqual([c.tokenizerSwitchesSkipped, c.tokenizerSwitchesSkippedArrive, c.tokenizerSwitchesSkippedImage], [3, 1, 1]);
   const text = footer(L);
   assert.equal(c.tokenizerSwitchesSkippedUp, 2);
-  // builder, round 11: one of the three had hidden content in context, which the footer now words apart (R11-L1)
-  assert.match(text, /\(the published ratio; every switch came with an image or PDF, or while content the transcript does not show was in context, so they could not be measured\)\. Where a switch came with an image or PDF, or while only images of unknown size were in context: after a switch to the newer tokenizer, if the real ratio is higher, the difference is mostly found as content the transcript does not show, and if it is lower, it comes out of that content first and the rest is spread over the other causes; after a switch to the older one, the other way round\. Where other content the transcript does not show was already in context, the difference mixes with that content's own error, so it can raise or lower that content's share and the other causes' either way\./);
+  // builder, rounds 11 and 11b: hidden content was in context at some of them, so no direction is
+  // named for any (R11-L1, R11b-L1)
+  assert.match(text, /\(the published ratio; every switch came with an image or PDF, or while content the transcript does not show was in context, so they could not be measured\)\. Other content the transcript does not show was also in context at one or more switches, and the difference mixes with that content's own error, so it can raise or lower that content's share and the other causes' either way\./);
+  assert.doesNotMatch(text, /The switch was|Every switch was|After a switch to the/);
   assert.doesNotMatch(text, /whose real size|The switch was|Every switch was/);
 });
 

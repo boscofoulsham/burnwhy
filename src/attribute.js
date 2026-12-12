@@ -489,13 +489,18 @@ export function tokenizerOf(model) {
  * `skipped`, with what blocked them (for the footer, src/render.js): content arriving with the
  * switch (`skippedArrive`, of which `skippedArriveUnknown` brought a document or an image of
  * unknown size), an image of unknown size in context (`skippedImage`), else hidden content in
- * context; and which way they went (`skippedUp`: to the newer tokenizer). Unless hidden content
- * was carried into the switch, the way decides where a difference between the real ratio and the
- * one used goes: a real ratio above it after a switch to the newer tokenizer (or below it after a
- * switch to the older one) makes the input jump by more than the content explains, which is found
- * as hidden content; the other way, the input jumps by less, which comes out of hidden content
- * already found and is otherwise spread over the visible causes. With hidden content carried, the
- * difference mixes with that content's own error and can go either way.
+ * context; and which way they went (`skippedUp`: to the newer tokenizer).
+ *
+ * `skippedSure` counts the switches for which the way alone decides where a difference between the
+ * real ratio and the one used goes: a real ratio above it after a switch to the newer tokenizer (or
+ * below it after a switch to the older one) makes the input jump by more than the content explains,
+ * which is found as hidden content; the other way, the input jumps by less, which comes out of
+ * hidden content already found and is otherwise spread over the visible causes. That holds only
+ * with nothing else uncertain in context (test/footer-sweep.test.js): no hidden content carried at
+ * all, no document (its page images don't scale with the tokenizer), and, on a switch to the older
+ * tokenizer, no image of unknown size (its excess on the high tier was found under the ratio used,
+ * and it goes when the tier drops). Every other switch mixes the difference with that content's own
+ * error, and it can go either way (burnwhy.review11.md, R11-L1 and R11b-L1).
  */
 export function tokenizerScales(ctx, calls, k, hidden = null) {
   const fam = ctx.map((p) => tokenizerOf(calls[p.c].model));
@@ -506,9 +511,9 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
     if (fam[i] === 'claude-old') nOld++;
     else if (fam[i] === 'claude-new') nNew++;
   });
-  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0, skippedDoc: 0, skippedArrive: 0, skippedArriveUnknown: 0, skippedImage: 0, skippedUp: 0 };
+  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0, skippedDoc: 0, skippedArrive: 0, skippedArriveUnknown: 0, skippedImage: 0, skippedUp: 0, skippedSure: 0 };
   const est = [];
-  let skipped = 0, skippedDoc = 0, skippedArrive = 0, skippedArriveUnknown = 0, skippedImage = 0, skippedUp = 0;
+  let skipped = 0, skippedDoc = 0, skippedArrive = 0, skippedArriveUnknown = 0, skippedImage = 0, skippedUp = 0, skippedSure = 0;
   for (let i = 0, prev = -1; i < ctx.length; i++) {
     const p = ctx[i];
     if (!live(p)) continue;
@@ -526,10 +531,13 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
         // what blocked it (the footer says): content arriving with the switch (a document or an
         // image of unknown size, or only images of known size), an image of unknown size in context,
         // or hidden content in context
-        if ((p.d || 0) > (a.d || 0)) {
+        const arrives = (p.d || 0) > (a.d || 0);
+        if (arrives) {
           skippedArrive++;
           if ((p.o || 0) > (a.o || 0) || (p.g || 0) > (a.g || 0)) skippedArriveUnknown++;
         } else if (!(carried > 0.01 * a.T)) skippedImage++;
+        // whether the way of the switch alone decides where the difference goes (see above)
+        if (!(carried > 0) && !((a.o || 0) > 0) && (fam[i] === 'claude-new' || !((a.g || 0) > 0))) skippedSure++;
         prev = i;
         continue;
       }
@@ -545,7 +553,7 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
   ratio = Math.min(RATIO_RANGE[1], Math.max(RATIO_RANGE[0], ratio));
   const ref = nNew > nOld ? ratio : 1; // the scale of the tokenizer most requests used
   const m = fam.map((f) => (f === 'claude-new' ? ratio : 1) / (f === 'other' ? 1 : ref));
-  return { m, ratio, measured: est.length, skipped, skippedDoc, skippedArrive, skippedArriveUnknown, skippedImage, skippedUp };
+  return { m, ratio, measured: est.length, skipped, skippedDoc, skippedArrive, skippedArriveUnknown, skippedImage, skippedUp, skippedSure };
 }
 
 /** The pricing scheme most requests used (for reporting). */
@@ -1025,7 +1033,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, imageGuess: { ...guess }, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0, tokenizerSwitchesSkippedArrive: tok.skippedArrive || 0, tokenizerSwitchesSkippedArriveUnknown: tok.skippedArriveUnknown || 0, tokenizerSwitchesSkippedImage: tok.skippedImage || 0, tokenizerSwitchesSkippedUp: tok.skippedUp || 0 },
+    calibration: { ...cal, hasShape, imageGuess: { ...guess }, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0, tokenizerSwitchesSkippedArrive: tok.skippedArrive || 0, tokenizerSwitchesSkippedArriveUnknown: tok.skippedArriveUnknown || 0, tokenizerSwitchesSkippedImage: tok.skippedImage || 0, tokenizerSwitchesSkippedUp: tok.skippedUp || 0, tokenizerSwitchesSkippedSure: tok.skippedSure || 0 },
     calls: perCall,
     items: acc,
     causes,
