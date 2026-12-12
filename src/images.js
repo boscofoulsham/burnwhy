@@ -149,17 +149,21 @@ export const MAX_IMAGE_TOKENS = { std: TIERS.standard.max, high: TIERS.high.max,
  * whose size the data does not give (counted at DEFAULT_SIZE in src/attribute.js).
  */
 export function mediaOf(block, kind = 'image') {
-  if (kind === 'document') return { std: DOC_TOKENS, high: DOC_TOKENS, oai: DOC_TOKENS, guessed: false };
+  if (kind === 'document') return { std: DOC_TOKENS, high: DOC_TOKENS, oai: DOC_TOKENS, guessed: false, doc: true };
   const size = imageSize(imageData(block));
   if (!size) return { std: 0, high: 0, oai: 0, guessed: true };
   return { ...imageTokens(size.w, size.h), guessed: false };
 }
 
-/** Adds one block into an item's totals: n blocks, gN of them images of unknown size, and the tokens of the rest per scheme. */
+/**
+ * Adds one block into an item's totals: n blocks, gN of them images of unknown size, oN of them
+ * documents, and the tokens of the rest per scheme.
+ */
 export function addMedia(into, m) {
-  const t = into || { n: 0, gN: 0, std: 0, high: 0, oai: 0 };
+  const t = into || { n: 0, gN: 0, oN: 0, std: 0, high: 0, oai: 0 };
   t.n++;
   if (m.guessed) t.gN++;
+  if (m.doc) t.oN++;
   t.std += m.std;
   t.high += m.high;
   t.oai += m.oai;

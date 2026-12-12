@@ -220,7 +220,9 @@ test('round9: the footer does not say the ratio difference is counted with image
   const { L } = await claude({ seed: 1, model: sh.model, ratio: 1.1, steps: sh.steps });
   assert.equal(L.calibration.tokenizerSwitchesSkipped, 1);
   assert.doesNotMatch(footer(L), /any difference from the published ratio is counted with that content/);
-  assert.match(footer(L), /any difference from the published ratio is spread over the other causes/);
+  // builder, round 10: the footer now says where the difference goes by the way the switch went
+  // (R10-L2); this switch was to the newer tokenizer and the real ratio is lower
+  assert.match(footer(L), /if it is lower, it comes out of that content first and the rest is spread over the other causes/);
 });
 
 test('round9: --json carries the image note fields for a switch session with images of unknown size', async () => {

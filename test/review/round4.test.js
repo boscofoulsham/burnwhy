@@ -160,10 +160,12 @@ test('round4: a PDF that arrives with the only tokenizer switch: the published r
   const fc = hiddenOf(c.L) / c.g.truth.PDF;
   assert.ok(fc > 0.6 && fc <= 1.02, `true ratio 1.3: ${(100 * fc).toFixed(0)}% found`);
   const text = run([], { home: a.home, cwd: a.cwd }).out;
-  assert.match(text, /the one switch came with or after a PDF or image whose real size the transcript does not show/);
+  assert.match(text, /the one switch came with a PDF or an image whose real size the transcript does not show/);
+  // builder, round 10: and where the difference goes, by the way the switch went (R10-L1)
+  assert.match(text, /The switch was to the older tokenizer: if the real ratio is lower, the difference is mostly found as content the transcript does not show/);
   const readme = readFileSync(join(ROOT, 'README.md'), 'utf8');
   assert.doesNotMatch(readme, /comes with an image or document in the same request, the published 1\.3 is used and any difference is spread over visible content/);
-  assert.match(readme, /goes into that content's share/);
+  assert.match(readme, /a document sent with a switch takes the difference into its share only as far as it has a share to give/);
 });
 
 // R4-L2 (ASSUMED that image/PDF-page pixels are not rescaled by the text tokenizer: image tokens

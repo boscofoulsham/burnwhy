@@ -74,8 +74,8 @@ function* replay(s) {
   let fixed = null;
   // kept: items a compaction kept from before it (they open the new run)
   // dcum: image and document blocks so far; icum: the tokens of those of known size, per pricing
-  // scheme; gcum: images of unknown size; mpos: the positions of the items that have any
-  const newHist = () => ({ idx: [], cum: [0], dcum: [0], icum: { std: [0], high: [0], oai: [0] }, gcum: [0], mpos: [], seen: 0, d: null, forkN: 0, pos: null, kept: null });
+  // scheme; gcum: images of unknown size; ocum: documents; mpos: the positions of the items that have any
+  const newHist = () => ({ idx: [], cum: [0], dcum: [0], icum: { std: [0], high: [0], oai: [0] }, gcum: [0], ocum: [0], mpos: [], seen: 0, d: null, forkN: 0, pos: null, kept: null });
   const add = (run, i, kept = false) => {
     if (kept) (run.kept || (run.kept = new Set())).add(i);
     const md = s.items[i].media;
@@ -85,6 +85,7 @@ function* replay(s) {
     run.dcum.push(run.dcum[run.dcum.length - 1] + (md ? md.n : 0));
     for (const sc of SCHEMES) run.icum[sc].push(run.icum[sc][run.icum[sc].length - 1] + (md ? md[sc] : 0));
     run.gcum.push(run.gcum[run.gcum.length - 1] + (md ? md.gN : 0));
+    run.ocum.push(run.ocum[run.ocum.length - 1] + (md ? md.oN || 0 : 0));
   };
   let hist = newHist();
   runs.push(hist);
@@ -485,7 +486,15 @@ export function tokenizerOf(model) {
  * content already carried (`hidden`, per request, from a first pass). Images and PDF pages are priced largely by their
  * pixels (https://platform.claude.com/docs/en/build-with-claude/vision), which the text tokenizer
  * does not change, so they would pull the measured ratio towards 1. Such switches are counted in
- * `skipped`.
+ * `skipped`, with what blocked them (for the footer, src/render.js): content arriving with the
+ * switch (`skippedArrive`, of which `skippedArriveUnknown` brought a document or an image of
+ * unknown size), an image of unknown size in context (`skippedImage`), else hidden content in
+ * context; and which way they went (`skippedUp`: to the newer tokenizer). The way decides where a
+ * difference between the real ratio and the one used goes: a real ratio above it after a switch to
+ * the newer tokenizer (or below it after a switch to the older one) makes the input jump by more
+ * than the content explains, which is found as hidden content; the other way, the input jumps by
+ * less, which comes out of hidden content already found and is otherwise spread over the visible
+ * causes.
  */
 export function tokenizerScales(ctx, calls, k, hidden = null) {
   const fam = ctx.map((p) => tokenizerOf(calls[p.c].model));
@@ -496,9 +505,9 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
     if (fam[i] === 'claude-old') nOld++;
     else if (fam[i] === 'claude-new') nNew++;
   });
-  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0, skippedDoc: 0, skippedArrive: 0, skippedImage: 0 };
+  if (!nOld || !nNew) return { m: null, ratio: null, measured: 0, skipped: 0, skippedDoc: 0, skippedArrive: 0, skippedArriveUnknown: 0, skippedImage: 0, skippedUp: 0 };
   const est = [];
-  let skipped = 0, skippedDoc = 0, skippedArrive = 0, skippedImage = 0;
+  let skipped = 0, skippedDoc = 0, skippedArrive = 0, skippedArriveUnknown = 0, skippedImage = 0, skippedUp = 0;
   for (let i = 0, prev = -1; i < ctx.length; i++) {
     const p = ctx[i];
     if (!live(p)) continue;
@@ -509,14 +518,17 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
       const carried = hidden ? hidden[prev] * (a.m || 1) : 0;
       if ((p.d || 0) > (a.d || 0) || (p.g || 0) > 0 || carried > 0.01 * a.T) {
         skipped++;
-        // with an image or document arriving or in context, or with other hidden content only
-        if ((p.d || 0) > 0) skippedDoc++;
-        // where the difference from the ratio used goes (the footer says): content arriving with the
-        // switch takes it in its share; an image of unknown size in context alone is charged at the
-        // default whatever the ratio, so it is spread over the other causes; hidden content in
-        // context shares it with them
-        if ((p.d || 0) > (a.d || 0)) skippedArrive++;
-        else if (!(carried > 0.01 * a.T)) skippedImage++;
+        if (fam[i] === 'claude-new') skippedUp++;
+        // with a document or an image of unknown size arriving or in context (the footer names them
+        // only then), or with other content only
+        if ((p.o || 0) > 0 || (p.g || 0) > 0) skippedDoc++;
+        // what blocked it (the footer says): content arriving with the switch (a document or an
+        // image of unknown size, or only images of known size), an image of unknown size in context,
+        // or hidden content in context
+        if ((p.d || 0) > (a.d || 0)) {
+          skippedArrive++;
+          if ((p.o || 0) > (a.o || 0) || (p.g || 0) > (a.g || 0)) skippedArriveUnknown++;
+        } else if (!(carried > 0.01 * a.T)) skippedImage++;
         prev = i;
         continue;
       }
@@ -532,7 +544,7 @@ export function tokenizerScales(ctx, calls, k, hidden = null) {
   ratio = Math.min(RATIO_RANGE[1], Math.max(RATIO_RANGE[0], ratio));
   const ref = nNew > nOld ? ratio : 1; // the scale of the tokenizer most requests used
   const m = fam.map((f) => (f === 'claude-new' ? ratio : 1) / (f === 'other' ? 1 : ref));
-  return { m, ratio, measured: est.length, skipped, skippedDoc, skippedArrive, skippedImage };
+  return { m, ratio, measured: est.length, skipped, skippedDoc, skippedArrive, skippedArriveUnknown, skippedImage, skippedUp };
 }
 
 /** The pricing scheme most requests used (for reporting). */
@@ -631,7 +643,7 @@ export function attribute(s, opts = {}) {
     // those of known size, and the number of images of unknown size
     const tz = tokenizerOf(c.model);
     const sc = schemeOf(s.agent, tz);
-    ctx.push({ ...r, x, d: r.hist.dcum[r.n], Ik: r.hist.icum[sc][r.n], g: r.hist.gcum[r.n], sc, cap: capSchemeOf(s.agent, tz), T, side: c.side || (c.advisor ? 'advisor' : null) });
+    ctx.push({ ...r, x, d: r.hist.dcum[r.n], Ik: r.hist.icum[sc][r.n], g: r.hist.gcum[r.n], o: r.hist.ocum[r.n], sc, cap: capSchemeOf(s.agent, tz), T, side: c.side || (c.advisor ? 'advisor' : null) });
   }
   const live = (p) => p.T > 0 && !p.side;
   const hasShape = s.shapes.size > 0;
@@ -1012,7 +1024,7 @@ export function attribute(s, opts = {}) {
 
   return {
     session: s,
-    calibration: { ...cal, hasShape, imageGuess: { ...guess }, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0, tokenizerSwitchesSkippedArrive: tok.skippedArrive || 0, tokenizerSwitchesSkippedImage: tok.skippedImage || 0 },
+    calibration: { ...cal, hasShape, imageGuess: { ...guess }, imageScheme: mainScheme(ctx), steps: st.steps.filter((x) => !x.kept && x.size > 0).length, tokenizerRatio: tok.ratio, tokenizerSwitches: tok.measured, tokenizerSwitchesSkipped: tok.skipped || 0, tokenizerSwitchesSkippedDoc: tok.skippedDoc || 0, tokenizerSwitchesSkippedArrive: tok.skippedArrive || 0, tokenizerSwitchesSkippedArriveUnknown: tok.skippedArriveUnknown || 0, tokenizerSwitchesSkippedImage: tok.skippedImage || 0, tokenizerSwitchesSkippedUp: tok.skippedUp || 0 },
     calls: perCall,
     items: acc,
     causes,

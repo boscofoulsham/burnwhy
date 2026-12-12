@@ -149,10 +149,11 @@ test('kept: the tokenizer footer names a PDF or image only when there was one', 
   const ghost = await footer(at({ 10: [{ k: 'ghost', tok: 15000 }], 20: [{ k: 'model', model: OPUS48, mult: 1.3 }] }));
   assert.equal(ghost.L.calibration.tokenizerSwitches, 0);
   assert.equal(ghost.L.calibration.tokenizerSwitchesSkipped, 1);
-  assert.match(ghost.text, /came with or after content the transcript does not show/);
+  // builder, round 10: the reason is worded by what blocked the switch (R10-L1)
+  assert.match(ghost.text, /came while content the transcript does not show was in context/);
   assert.doesNotMatch(ghost.text, /PDF or image/);
   const pdf = await footer(at({ 10: [{ k: 'pdf', pages: 20 }], 20: [{ k: 'model', model: OPUS48, mult: 1.3 }] }));
   assert.equal(pdf.L.calibration.tokenizerSwitchesSkipped, 1);
-  assert.match(pdf.text, /came with or after a PDF or image/);
+  assert.match(pdf.text, /came while a PDF or an image whose real size the transcript does not show was in context/);
   void SONNET46;
 });

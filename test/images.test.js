@@ -107,12 +107,12 @@ test('images: token cost follows the published table on both Claude tiers, and t
 test('images: content blocks carry their token cost per scheme, outside the characters', () => {
   const m = measureContent([{ type: 'text', text: 'abcd' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png(1920, 1080) } }]);
   assert.equal(m.chars, 4);
-  assert.deepEqual(m.media, { n: 1, gN: 0, std: 1560, high: 2691, oai: codexImageTokens(1920, 1080) });
+  assert.deepEqual(m.media, { n: 1, gN: 0, oN: 0, std: 1560, high: 2691, oai: codexImageTokens(1920, 1080) });
   // Claude in Chrome has written a file path where the data should be: size unknown
   const u = measureContent([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: '/tmp/shot.png' } }]);
-  assert.deepEqual(u.media, { n: 1, gN: 1, std: 0, high: 0, oai: 0 });
+  assert.deepEqual(u.media, { n: 1, gN: 1, oN: 0, std: 0, high: 0, oai: 0 });
   const d = measureContent([{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0xLjcK' } }]);
-  assert.deepEqual(d.media, { n: 1, gN: 0, std: DOC_TOKENS, high: DOC_TOKENS, oai: DOC_TOKENS });
+  assert.deepEqual(d.media, { n: 1, gN: 0, oN: 1, std: DOC_TOKENS, high: DOC_TOKENS, oai: DOC_TOKENS });
   // Codex keeps images as data URLs
   assert.equal(mediaOf({ type: 'input_image', image_url: `data:image/png;base64,${png(1280, 720)}` }).oai, 1104);
   assert.equal(mediaOf({ type: 'input_image', image_url: 'data:image/png;base64,iVBORw0KGgo=' }).guessed, true);
@@ -294,8 +294,9 @@ test('a tokenizer switch with images of unknown size in context is not measured,
   assert.equal(L.confidence.imageNote, true);
   assert.match(footer(L), /at the most one image can cost on each request's model \(~1\.6k or ~4\.8k tokens\) they would be/);
   assert.equal(c.tokenizerSwitchesSkippedImage, 1);
-  // the screenshots are charged at the default whatever the ratio: the difference goes to the other causes (R9-L2)
-  assert.match(footer(L), /taken to use 1\.30x the tokens for the same content \(the published ratio; the one switch came while images whose size the transcript does not show were in context, so it could not be measured, and any difference from the published ratio is spread over the other causes \(those images are counted at the default size whatever the ratio\)\)/);
+  // the screenshots are charged at the default whatever the ratio; where the difference goes depends
+  // on the way the switch went (R9-L2, R10-L2)
+  assert.match(footer(L), /taken to use 1\.30x the tokens for the same content \(the published ratio; the one switch came while images whose size the transcript does not show were in context, so it could not be measured\)\. The switch was to the newer tokenizer: if the real ratio is higher, the difference is mostly found as content the transcript does not show; if it is lower, it comes out of that content first and the rest is spread over the other causes\./);
   assert.doesNotMatch(footer(L), /counted with that content/);
 });
 

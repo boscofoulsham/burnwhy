@@ -161,18 +161,34 @@ function costLine(p, cost, st) {
   return l;
 }
 
-// Why the switches were not measured, and where the difference from the published ratio goes
-// (src/attribute.js, tokenizerScales): content that arrived with a switch takes it in its share; an
-// image of unknown size already in context is charged at the default whatever the ratio, so the
-// difference is spread over the other causes; hidden content already in context shares it with them.
+// Why the switches were not measured, and where a difference between the real ratio and the
+// published one goes (src/attribute.js, tokenizerScales). That depends on the way each switch went,
+// not on what blocked it: a real ratio above the published one after a switch to the newer
+// tokenizer (below it after a switch to the older one) makes the input jump by more than the content
+// explains, which is mostly found as content the transcript does not show; the other way, the jump
+// is smaller, which comes out of such content already found, and the rest is spread over the other
+// causes. The note only says a size is not shown for documents and images of unknown size, and
+// names them only when every switch came with or after one.
 function skippedSwitches(c) {
   const n = c.tokenizerSwitchesSkipped, arrive = c.tokenizerSwitchesSkippedArrive || 0, image = c.tokenizerSwitchesSkippedImage || 0;
+  const unknown = c.tokenizerSwitchesSkippedArriveUnknown || 0, up = c.tokenizerSwitchesSkippedUp || 0;
   const one = n === 1;
-  const which = one ? 'the one switch' : 'every switch';
-  const could = `so ${one ? 'it' : 'they'} could not be measured, and any difference from the published ratio is`;
-  if (image === n) return `${which} came while images whose size the transcript does not show were in context, ${could} spread over the other causes (those images are counted at the default size whatever the ratio)`;
-  const what = c.tokenizerSwitchesSkippedDoc === n ? 'a PDF or image whose real size the transcript does not show' : 'content the transcript does not show';
-  return `${which} came with or after ${what}, ${could} ${arrive === n ? 'counted with that content' : 'shared between that content and the other causes'}`;
+  let why;
+  if (image === n) why = 'came while images whose size the transcript does not show were in context';
+  else if (arrive === n) why = unknown === n ? `came with a PDF or an image whose real size the transcript does not show` : unknown === 0 ? `came with ${one ? 'an image' : 'images'}` : 'came with images or PDFs';
+  else if (!arrive && !image) why = c.tokenizerSwitchesSkippedDoc === n ? 'came while a PDF or an image whose real size the transcript does not show was in context' : 'came while content the transcript does not show was in context';
+  else why = 'came with an image or PDF, or while content the transcript does not show was in context';
+  const reason = `${one ? 'the one switch' : 'every switch'} ${why}, so ${one ? 'it' : 'they'} could not be measured`;
+  const found = 'the difference is mostly found as content the transcript does not show';
+  const spread = 'it comes out of that content first and the rest is spread over the other causes';
+  let where;
+  if (up === n || up === 0) {
+    const [hi, lo] = up ? ['higher', 'lower'] : ['lower', 'higher'];
+    where = `${one ? 'The switch was' : 'Every switch was'} to the ${up ? 'newer' : 'older'} tokenizer: if the real ratio is ${hi}, ${found}; if it is ${lo}, ${spread}.`;
+  } else {
+    where = `After a switch to the newer tokenizer, if the real ratio is higher, ${found}, and if it is lower, ${spread}; after a switch to the older one, the other way round.`;
+  }
+  return { reason, where };
 }
 
 function renderFooter(lines, L, opts, st) {
@@ -198,7 +214,10 @@ function renderFooter(lines, L, opts, st) {
     notes.push(`Low confidence: ${n} ${n === 1 ? 'image has' : 'images have'} no size in the ${where} (the image data is missing or unreadable). Each was counted as a ${DEFAULT_SIZE.join('x')} screenshot (~${fmtTokens(c.imageGuess[c.imageScheme])} tokens), ${pct(cf.guessedImages, L.totals.input)} of input; at the most one image can cost ${caps.length > 1 ? `on each request's model (~${caps.join(' or ~')} tokens)` : `on the model that carried ${n === 1 ? 'it' : 'them'} (~${caps[0]} tokens)`} ${n === 1 ? 'it' : 'they'} would be ${pct(cf.guessedImagesMax, L.totals.input)}. So the share charged to images is uncertain, and so are the shares of the causes they came with.`);
   }
   notes.push(`Token counts are what the API reported. The split by cause is an estimate: content sizes are measured from the ${where} at ${(1 / c.k).toFixed(1)} chars/token (${c.method === 'fit' ? 'fitted to this session' : 'default'}${cf && cf.media > 0 ? '; images and PDFs are counted in tokens' : ''}) and scaled so each request adds up to its reported total.`);
-  if (c.tokenizerRatio) notes.push(`This session used both Claude tokenizers (Claude 4.7 and later, and Sonnet 4.6 and earlier). Requests on the newer one were taken to use ${c.tokenizerRatio.toFixed(2)}x the tokens for the same content (${c.tokenizerSwitches ? `measured at ${c.tokenizerSwitches} ${c.tokenizerSwitches === 1 ? 'switch' : 'switches'}` : c.tokenizerSwitchesSkipped ? `the published ratio; ${skippedSwitches(c)}` : 'the published ratio; no switch to measure'}).`);
+  if (c.tokenizerRatio) {
+    const sk = !c.tokenizerSwitches && c.tokenizerSwitchesSkipped ? skippedSwitches(c) : null;
+    notes.push(`This session used both Claude tokenizers (Claude 4.7 and later, and Sonnet 4.6 and earlier). Requests on the newer one were taken to use ${c.tokenizerRatio.toFixed(2)}x the tokens for the same content (${c.tokenizerSwitches ? `measured at ${c.tokenizerSwitches} ${c.tokenizerSwitches === 1 ? 'switch' : 'switches'}` : sk ? `the published ratio; ${sk.reason}` : 'the published ratio; no switch to measure'}).${sk ? ` ${sk.where}` : ''}`);
+  }
   if (L.session.badLines) {
     notes.push(L.session.badLast
       ? 'The last line could not be parsed and was skipped (a session still being written ends with a partial line).'
