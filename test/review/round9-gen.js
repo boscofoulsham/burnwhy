@@ -46,6 +46,8 @@ const isNew = (model) => /opus-4-[789]|opus-5|sonnet-5|mythos/.test(model);
  *   {k:'prompt', chars, imgs:[img], pdf:{pages, perPage}}
  *   {k:'tool', name, input, label, chars, dens, kind, imgs:[img]}
  *   {k:'end', chars} {k:'model', model} {k:'mark', name}
+ *   {k:'ghost', tok}: tokens in context the transcript has no line for (text, scales with the
+ *     tokenizer; tok in the older tokenizer's units; builder, round 11c)
  *   {k:'compact', keep: markName?, summary} {k:'rewind', to: markName}
  * img: {w, h, data: 'png'|'jpeg'|'path'|'cut'}
  */
@@ -135,6 +137,8 @@ export function gen9({ home, cwd, steps, seed = 1, model: model0 = 'claude-sonne
     } else if (st.k === 'end') {
       call([{ type: 'text', text: words(st.chars || 300, r, 'prose') }]);
       out.push({ type: 'last-prompt', lastPrompt: 'p', leafUuid: parent, sessionId: sid });
+    } else if (st.k === 'ghost') {
+      ctx.push({ u: parent, label: 'ghost', txt: st.tok, imgs: [] });
     } else if (st.k === 'model') {
       model = st.model;
       env({ type: 'system', subtype: 'local_command', content: '<command-name>/model</command-name>', level: 'info', isMeta: false });

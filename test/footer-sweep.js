@@ -21,7 +21,7 @@ import { gen9, coding } from './review/round9-gen.js';
 
 export const OP = 'claude-opus-4-8', SN = 'claude-sonnet-4-6';
 const SHOT = 'MCP output: browser screenshot';
-const ART = new Set(['prompts', SHOT, 'hidden']);
+const ART = new Set(['prompts', SHOT, 'hidden', 'ghost']);
 const shot = (data, w = 1920, h = 1080) => ({ k: 'tool', name: 'mcp__browser__screenshot', input: {}, label: SHOT, chars: 60, dens: 0.3, kind: 'page', imgs: [{ w, h, data }] });
 
 /**
@@ -29,9 +29,10 @@ const shot = (data, w = 1920, h = 1080) => ({ k: 'tool', name: 'mcp__browser__sc
  * the switch), 'context' (eight earlier screenshots) or 'both'; hidden: a 10-page PDF sent early on;
  * size 'known' (PNG data) or 'unknown' (a file path where the data should be); arriveSize, when
  * given, for the image arriving with the switch only; shots, how many screenshots in context (8);
- * pages, the PDF's pages (10).
+ * pages, the PDF's pages (10); ghost, tokens of content the transcript does not show at all, a
+ * few turns before the switch (R11c-L1).
  */
-export function shapeSteps({ seed, image, hidden, size, arriveSize = size, shots = 8, pages = 10, perPage = 3000, w = 1920, h = 1080 }) {
+export function shapeSteps({ seed, image, hidden, size, arriveSize = size, shots = 8, pages = 10, perPage = 3000, w = 1920, h = 1080, ghost = 0 }) {
   const data = size === 'known' ? 'png' : 'path';
   const arriveData = arriveSize === 'known' ? 'png' : 'path';
   const SW = 10;
@@ -41,6 +42,7 @@ export function shapeSteps({ seed, image, hidden, size, arriveSize = size, shots
     hook: (i) => (image !== 'arrive' && i < 3 * shots && i % 3 === 1 ? { replace: true, steps: [shot(data, w, h)] } : null),
     turnHook: (t) => {
       if (t === 2 && hidden) return Object.assign([], { prompt: { pdf: { pages, perPage } } });
+      if (t === 7 && ghost) return [{ k: 'ghost', tok: ghost }];
       if (t === SW) return Object.assign([{ k: 'model', model: 'SWITCH' }], image !== 'context' ? { prompt: { imgs: [{ w: 1920, h: 1080, data: arriveData }] } } : {});
       return null;
     },
@@ -106,6 +108,10 @@ export function shapes(seeds) {
     for (const dir of ['up', 'down']) out.push({ seed, dir, image: 'arrive', hidden: true, size: 'known', pages: 2 });
     for (const shots of [1, 2]) out.push({ seed, dir: 'down', image: 'context', hidden: false, size: 'unknown', shots });
     out.push({ seed, dir: 'down', image: 'context', hidden: false, size: 'unknown', w: 1280, h: 720 });
+    // a little content the transcript does not show at all (2.5k to 4k tokens, around the step bar
+    // and 1% of a request), then a PNG with the switch: any of it carried makes the switch "mixes"
+    // (R11c-L1: with the old 1% line instead, some of these claimed a direction the numbers deny)
+    for (const ghost of [2500, 3000, 3500, 4000]) for (const dir of ['up', 'down']) out.push({ seed, dir, image: 'arrive', hidden: false, size: 'known', ghost });
   }
   return out;
 }
