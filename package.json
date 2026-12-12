@@ -1,6 +1,6 @@
 {
   "name": "burnwhy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Explains why your coding agent burned so much of your quota: attributes every token in a Claude Code or Codex session to a cause and suggests specific fixes.",
   "type": "module",
   "bin": {
